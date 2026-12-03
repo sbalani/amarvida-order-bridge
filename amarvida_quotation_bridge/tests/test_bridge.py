@@ -91,7 +91,7 @@ class TestQuotationBridge(TransactionCase):
         response = self.bridge().bridge_import_quotation(request)
         # Render the actual Odoo 18 QWeb template. In Odoo test mode PDF
         # rendering falls back to HTML; the PDF RPC gate is checked separately.
-        html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma_invoice", res_ids=[response["order_id"]])
+        html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma_invoice", [response["order_id"]])
         self.assertIn("Website quotation pending manual review", html.decode() if isinstance(html, bytes) else html)
         self.assertIn("Pro-Forma Invoice", html.decode() if isinstance(html, bytes) else html)
         with patch.object(type(self.env["ir.actions.report"]), "_render_qweb_pdf", return_value=(b"%PDF synthetic", "pdf")) as render:
