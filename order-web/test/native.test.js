@@ -224,6 +224,10 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
     assert.equal((await fetch(`${url}/internal/bridges`, { headers: { authorization: 'Bearer synthetic-only-operator-token-32-characters' } })).status, 200);
     assert.equal((await fetch(`${url}/internal/orders/${reference}/pdf`, { headers: { authorization: 'Bearer synthetic-only-operator-token-32-characters', 'x-request-hash': '0'.repeat(64) } })).status, 404);
     assert.equal((await post('https://pedido.amarvidamango.com', request)).status, 200);
+    await app.client.db(dbname).collection('accounts').updateOne({ _id: accountId }, { $set: { status: 'paused' } });
+    assert.equal((await post('https://pedido.amarvidamango.com', body())).status, 403);
+    assert.equal((await fetch(`${url}/internal/bridges`, { headers: { authorization: 'Bearer synthetic-only-operator-token-32-characters' } })).status, 404);
+    await app.client.db(dbname).collection('accounts').updateOne({ _id: accountId }, { $set: { status: 'active' } });
     const split = { ...body(), company: 'Compañía sintética',
       address: 'Dirección con acento', notes: 'Primera\r\nSegunda' };
     const encoded = Buffer.from(JSON.stringify(split));

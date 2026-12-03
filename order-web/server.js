@@ -48,6 +48,8 @@ async function listen(config = process.env) {
     }
     if (req.method === 'GET' && req.url.startsWith('/internal/')) {
       if (!operatorAllowed(req, config.OPERATOR_TOKEN)) { respond(404, { error: 'No encontrado' }); return; }
+      try { await assertAccountActive(db, accountId); }
+      catch { respond(404, { error: 'No encontrado' }); return; }
       if (req.url === '/internal/bridges') {
         const rows = await db.collection('orderrequests').find({ accountId, 'bridge.state': { $in: ['manual_reconcile', 'retry', 'ready'] } },
           { projection: { _id: 0, reference: 1, 'bridge.state': 1, 'bridge.attempts': 1,
