@@ -1,0 +1,15 @@
+.git
+**/node_modules
+**/__pycache__
+.env*
+*.pem
+*.key
+agent-events.jsonl
+opencode-events.jsonl
+reviewed-agent-events.jsonl
+finalize-agent-events.jsonl
+AGENTS.md
+PROJECT_BRIEF.md
+OPERATOR_REVIEW.md
+FINISH_ORDER_FLOW.md
+KVM2_CLEANUP_NOTICE.md

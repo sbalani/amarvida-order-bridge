@@ -3,25 +3,53 @@
 const { createHash } = require('node:crypto');
 
 function canonicalRequest(order) {
-  if (!order || Object.keys(order).sort().join(',') !== 'boxes,email,name,order_uuid') {
+  const required = ['order_uuid', 'company', 'contactName', 'email', 'address', 'postalCode', 'city', 'country', 'boxes'];
+  const optional = ['phone', 'notes'];
+  if (!order || typeof order !== 'object' || Array.isArray(order) ||
+      required.some(field => !Object.hasOwn(order, field)) ||
+      Object.keys(order).some(field => !required.includes(field) && !optional.includes(field))) {
     throw new Error('unexpected order fields');
   }
-  const { boxes, email, name, order_uuid: uuid } = order;
+  const { boxes, order_uuid: uuid } = order;
+  const limits = { company: 160, contactName: 120, email: 254, phone: 40,
+    address: 250, postalCode: 20, city: 120, country: 80, notes: 1000 };
   if (typeof uuid !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid) ||
-      typeof name !== 'string' || !name.trim() || Array.from(name.trim()).length > 120 || /[\x00-\x1f]/.test(name.trim()) ||
-      typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || email.trim().length > 254 ||
-      !Number.isInteger(boxes) || boxes < 1 || boxes > 2) throw new Error('invalid order');
-  const payload = { order_uuid: uuid, name: name.trim(), email: email.trim().toLowerCase(), boxes };
-  const canonical = { boxes: payload.boxes, email: payload.email, name: payload.name, order_uuid: payload.order_uuid };
+      !Number.isInteger(boxes) || boxes < 1 || boxes > 100) throw new Error('invalid order');
+  const payload = { order_uuid: uuid, boxes };
+  for (const [field, limit] of Object.entries(limits)) {
+    const raw = Object.hasOwn(order, field) ? order[field] : '';
+    if (typeof raw !== 'string') throw new Error(`invalid ${field}`);
+    let value = raw.trim();
+    if ((required.includes(field) && !value) || Array.from(value).length > limit || /[\x00-\x1f]/.test(value)) {
+      throw new Error(`invalid ${field}`);
+    }
+    if (field === 'email') value = value.toLowerCase();
+    if (field === 'country') value = ['es', 'españa', 'espana'].includes(value.toLowerCase()) ? 'ES' : value.toUpperCase();
+    payload[field] = value;
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email) || !/^[A-Z]{2}$/.test(payload.country)) {
+    throw new Error('invalid email or ISO country');
+  }
+  const canonical = Object.fromEntries(Object.entries(payload).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
   const hash = createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
   return { payload, hash };
+}
+
+function cents(value) {
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(value));
+  if (!match) throw new Error('invalid money');
+  return BigInt(match[1]) * 100n + BigInt((match[2] || '').padEnd(2, '0'));
 }
 
 function assertQuote(quote, payload, hash) {
   if (!quote || quote.order_uuid !== payload.order_uuid || quote.request_hash !== hash ||
       quote.state !== 'draft' || quote.currency !== 'EUR' ||
-      Number(quote.untaxed) !== payload.boxes * 54.87 ||
       !Number.isSafeInteger(quote.order_id) || quote.order_id < 1) {
+    throw new Error('quotation mismatch: stop and reconcile manually');
+  }
+  try {
+    if (cents(quote.untaxed) !== BigInt(payload.boxes * 3 * 1829)) throw new Error('bad cents');
+  } catch {
     throw new Error('quotation mismatch: stop and reconcile manually');
   }
   return quote;

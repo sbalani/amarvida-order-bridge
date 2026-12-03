@@ -19,6 +19,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: Node integration contract tests
         run: node --test integration/quotation-contract.test.js
+      - name: Synthetic Mongo replica set and order service tests
+        run: |
+          docker run -d --name amarvida-mongo-ci --network host mongo:8 --replSet rs0 --bind_ip_all
+          trap 'docker stop amarvida-mongo-ci && docker rm amarvida-mongo-ci' EXIT
+          for n in {1..30}; do
+            if docker exec amarvida-mongo-ci mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          docker exec amarvida-mongo-ci mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          npm ci --prefix order-web --ignore-scripts --no-audit --no-fund
+          MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' npm test --prefix order-web
       - name: Install addon and run native tests on a synthetic database
         run: |
           set -o pipefail
@@ -28,12 +39,44 @@ jobs:
             odoo:18.0 odoo \
             --db_host=127.0.0.1 --db_port=5432 --db_user=odoo --db_password=odoo_test_only \
             -d amarvida_bridge_synthetic -i amarvida_quotation_bridge --without-demo=all \
-            --test-enable --test-tags /amarvida_quotation_bridge --stop-after-init \
+            --test-enable --test-tags /amarvida_quotation_bridge:TestQuotationBridge --stop-after-init \
             --log-level=test 2>&1 | tee odoo-test.log
           ! grep -Eq '(FAIL:|ERROR:|[1-9][0-9]* failed|[1-9][0-9]* error\(s\))' odoo-test.log
           grep -Eq '[1-9][0-9]* test' odoo-test.log
+      - name: Upgrade addon and validate real committed Odoo concurrency and proforma PDF (bounded)
+        run: |
+          set -o pipefail
+          timeout -k 5s 150s docker run --rm --network host \
+            -e HOST=127.0.0.1 -e PORT=5432 -e USER=odoo -e PASSWORD=odoo_test_only \
+            -v "$PWD:/mnt/extra-addons:ro" \
+            odoo:18.0 odoo \
+            --db_host=127.0.0.1 --db_port=5432 --db_user=odoo --db_password=odoo_test_only \
+            -d amarvida_bridge_synthetic -u amarvida_quotation_bridge --without-demo=all \
+            --stop-after-init \
+            --log-level=test 2>&1 | tee odoo-pdf-test.log
+          docker run --rm --network host -i -e HOST=127.0.0.1 -e PORT=5432 -e USER=odoo -e PASSWORD=odoo_test_only \
+            -v "$PWD:/mnt/extra-addons:ro" odoo:18.0 odoo shell \
+            --db_host=127.0.0.1 --db_port=5432 --db_user=odoo --db_password=odoo_test_only \
+            -d amarvida_bridge_synthetic --no-http < tests/odoo_fixture.py
+          docker run --rm --network host -i -e HOST=127.0.0.1 -e PORT=5432 -e USER=odoo -e PASSWORD=odoo_test_only \
+            -v "$PWD:/mnt/extra-addons:ro" odoo:18.0 odoo shell \
+            --db_host=127.0.0.1 --db_port=5432 --db_user=odoo --db_password=odoo_test_only \
+            -d amarvida_bridge_synthetic --no-http < tests/odoo_concurrency.py
+          docker run -d --name amarvida-odoo-ci --network host \
+            -e HOST=127.0.0.1 -e PORT=5432 -e USER=odoo -e PASSWORD=odoo_test_only \
+            -v "$PWD:/mnt/extra-addons:ro" odoo:18.0 odoo \
+            --db_host=127.0.0.1 --db_port=5432 --db_user=odoo --db_password=odoo_test_only \
+            -d amarvida_bridge_synthetic --http-interface=127.0.0.1 --http-port=8069
+          trap 'docker stop amarvida-odoo-ci && docker rm amarvida-odoo-ci' EXIT
+          for n in {1..30}; do
+            if curl -fsS http://127.0.0.1:8069/web/login >/dev/null; then break; fi
+            sleep 2
+          done
+          timeout -k 5s 90s docker exec amarvida-odoo-ci python3 /mnt/extra-addons/tests/odoo_http_smoke.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: odoo-synthetic-test-log
-          path: odoo-test.log
+          path: |
+            odoo-test.log
+            odoo-pdf-test.log

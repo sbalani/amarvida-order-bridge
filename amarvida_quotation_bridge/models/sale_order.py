@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import uuid
+from decimal import Decimal, ROUND_HALF_UP
 
 from psycopg2 import errorcodes
 
@@ -15,7 +16,10 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 GROUP = "amarvida_quotation_bridge.group_quotation_bridge"
 CONSTRAINT = "sale_order_amarvida_external_order_company_uuid_uniq"
 EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
-NOTE = "Website request: quotation pending manual review. Shipping and availability pending."
+NOTE = "Presupuesto pendiente de revisión comercial. Disponibilidad y envío pendientes de confirmar."
+PAID_CENTS_PER_BOX = 3 * 1829
+REQUIRED_FIELDS = {"order_uuid", "company", "contactName", "email", "address", "postalCode", "city", "country", "boxes"}
+OPTIONAL_FIELDS = {"phone", "notes"}
 
 
 class SaleOrder(models.Model):
@@ -23,6 +27,7 @@ class SaleOrder(models.Model):
 
     amarvida_external_uuid = fields.Char(copy=False, index=True, readonly=True)
     amarvida_request_hash = fields.Char(copy=False, readonly=True)
+    amarvida_customer_notes = fields.Text(copy=False, readonly=True)
 
     _sql_constraints = [
         (
@@ -51,17 +56,21 @@ class SaleOrder(models.Model):
         try:
             product_id = int(params.get_param(prefix + "product_id") or 0)
             pricelist_id = int(params.get_param(prefix + "pricelist_id") or 0)
+            expected_sku = params.get_param(prefix + "product_sku")
         except ValueError as exc:
             raise UserError("Invalid bridge configuration") from exc
         product = self.env["product.product"].sudo().browse(product_id).exists()
         pricelist = self.env["product.pricelist"].sudo().browse(pricelist_id).exists()
         if (
             not product
-            or product.default_code != "MAN-04"
+            or not expected_sku or product.default_code != expected_sku
             or (product.company_id and product.company_id != self.env.company)
+            or not product.active
             or not product.sale_ok
+            or product.uom_id != self.env.ref("uom.product_uom_unit")
             or not pricelist
             or (pricelist.company_id and pricelist.company_id != self.env.company)
+            or not pricelist.active
             or pricelist.currency_id.name != "EUR"
         ):
             raise UserError("Bridge product/pricelist configuration must be reviewed")
@@ -69,7 +78,7 @@ class SaleOrder(models.Model):
 
     @api.model
     def _bridge_payload(self, payload):
-        if not isinstance(payload, dict) or set(payload) != {"order_uuid", "name", "email", "boxes"}:
+        if not isinstance(payload, dict) or not REQUIRED_FIELDS <= set(payload) or set(payload) - REQUIRED_FIELDS - OPTIONAL_FIELDS:
             raise ValidationError("Unexpected website request fields")
         try:
             order_uuid = str(uuid.UUID(payload["order_uuid"]))
@@ -77,17 +86,37 @@ class SaleOrder(models.Model):
             raise ValidationError("Invalid order UUID") from exc
         if order_uuid != payload["order_uuid"]:
             raise ValidationError("Order UUID must be canonical")
-        name, email, boxes = payload["name"], payload["email"], payload["boxes"]
-        if not isinstance(name, str) or not isinstance(email, str) or type(boxes) is not int:
-            raise ValidationError("Invalid customer or quantity")
-        name, email = name.strip(), email.strip().lower()
-        if not 1 <= len(name) <= 120 or any(ord(char) < 32 for char in name):
-            raise ValidationError("Invalid customer name")
-        if len(email) > 254 or not EMAIL.fullmatch(email) or not 1 <= boxes <= 2:
-            raise ValidationError("Invalid email or box count")
-        canonical = {"order_uuid": order_uuid, "name": name, "email": email, "boxes": boxes}
+        boxes = payload["boxes"]
+        if type(boxes) is not int or not 1 <= boxes <= 100:
+            raise ValidationError("Invalid box count")
+        limits = {"company": 160, "contactName": 120, "email": 254, "phone": 40,
+                  "address": 250, "postalCode": 20, "city": 120, "country": 80, "notes": 1000}
+        canonical = {"order_uuid": order_uuid, "boxes": boxes}
+        for field, limit in limits.items():
+            raw = payload.get(field, "")
+            if not isinstance(raw, str):
+                raise ValidationError("Invalid %s" % field)
+            normalized = raw.strip()
+            if not normalized and field in REQUIRED_FIELDS:
+                raise ValidationError("Missing %s" % field)
+            if len(normalized) > limit or any(ord(char) < 32 for char in normalized):
+                raise ValidationError("Invalid %s" % field)
+            if field == "email":
+                normalized = normalized.lower()
+            if field == "country":
+                normalized = "ES" if normalized.casefold() in ("es", "españa", "espana") else normalized.upper()
+            canonical[field] = normalized
+        if not EMAIL.fullmatch(canonical["email"]) or not re.fullmatch(r"[A-Z]{2}", canonical["country"]):
+            raise ValidationError("Invalid email or ISO country code")
         digest = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
         return canonical, digest
+
+    @api.model
+    def _bridge_country(self, code):
+        country = self.env["res.country"].sudo().search([("code", "=", code)], limit=1)
+        if not country:
+            raise ValidationError("Unknown ISO destination country")
+        return country
 
     @api.model
     def _bridge_existing(self, order_uuid, digest):
@@ -102,10 +131,23 @@ class SaleOrder(models.Model):
         return order
 
     @api.model
-    def _bridge_partner(self, name, email):
+    def _bridge_partner(self, values, country):
         # Public email is not identity proof: create a separate review contact.
         # A duplicate import finds the existing quotation before reaching here.
-        return self.env["res.partner"].sudo().create({"name": name, "email": email, "company_id": self.env.company.id})
+        Partner = self.env["res.partner"].sudo()
+        common = {"company_id": self.env.company.id, "country_id": country.id,
+                  "street": values["address"], "zip": values["postalCode"], "city": values["city"]}
+        buyer = Partner.create({"name": values["company"] or values["contactName"],
+                                "is_company": bool(values["company"]), "email": values["email"],
+                                "phone": values["phone"], **common})
+        if values["company"]:
+            Partner.create({"name": values["contactName"], "type": "contact", "parent_id": buyer.id,
+                            "email": values["email"], "phone": values["phone"], "company_id": self.env.company.id})
+        invoice = Partner.create({"name": values["company"] or values["contactName"],
+                                  "type": "invoice", "parent_id": buyer.id, **common})
+        delivery = Partner.create({"name": values["company"] or values["contactName"],
+                                   "type": "delivery", "parent_id": buyer.id, **common})
+        return buyer, invoice, delivery
 
     @api.model
     def _bridge_result(self, order):
@@ -130,25 +172,43 @@ class SaleOrder(models.Model):
         if existing:
             return self._bridge_result(existing)
         product, pricelist = self._bridge_config()
+        country = self._bridge_country(values["country"])
         try:
             with self.env.cr.savepoint():
-                partner = self._bridge_partner(values["name"], values["email"])
+                partner, invoice, delivery = self._bridge_partner(values, country)
                 order = self.sudo().with_context(
                     tracking_disable=True, mail_create_nosubscribe=True, mail_create_nolog=True
                 ).create({
                     "company_id": self.env.company.id,
                     "partner_id": partner.id,
+                    "partner_invoice_id": invoice.id,
+                    "partner_shipping_id": delivery.id,
                     "pricelist_id": pricelist.id,
+                    "require_signature": False,
+                    "require_payment": False,
                     "client_order_ref": values["order_uuid"],
                     "amarvida_external_uuid": values["order_uuid"],
                     "amarvida_request_hash": digest,
+                    "amarvida_customer_notes": values["notes"],
                     "note": NOTE,
                     "order_line": [
                         (0, 0, {"product_id": product.id, "product_uom_qty": values["boxes"] * 3, "price_unit": 18.29}),
                         (0, 0, {"product_id": product.id, "product_uom_qty": values["boxes"] * 3, "price_unit": 0.0}),
                     ],
                 })
-                if order.state != "draft" or order.currency_id.name != "EUR" or round(order.amount_untaxed, 2) != values["boxes"] * 54.87:
+                cents = int((Decimal(str(order.amount_untaxed)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+                if (order.state != "draft" or order.currency_id.name != "EUR"
+                        or cents != values["boxes"] * PAID_CENTS_PER_BOX
+                        or order.require_payment or order.require_signature
+                        or order.partner_invoice_id != invoice or order.partner_shipping_id != delivery
+                        or order.partner_shipping_id.country_id != country
+                        or len(order.order_line) != 2
+                        or sorted((line.product_id.id, Decimal(str(line.product_uom_qty)),
+                                   Decimal(str(line.price_unit)))
+                                  for line in order.order_line) != sorted([
+                                      (product.id, Decimal(values["boxes"] * 3), Decimal("18.29")),
+                                      (product.id, Decimal(values["boxes"] * 3), Decimal("0")),
+                                  ])):
                     raise UserError("Quotation did not pass offer validation")
         except Exception as exc:
             if getattr(exc, "pgcode", None) != errorcodes.UNIQUE_VIOLATION or getattr(getattr(exc, "diag", None), "constraint_name", None) != CONSTRAINT:
