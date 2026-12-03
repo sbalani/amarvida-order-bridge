@@ -58,7 +58,7 @@ assert '18,29' in text or '18.29' in text, text
 assert '0,00' in text or '0.00' in text, text
 assert '164,61' in text or '164.61' in text, text
 assert 'Pro-Forma Invoice' not in text and 'Issued Date' not in text and 'Quotation Date' not in text, text
-assert 'Factura' in text and 'Fecha' in text, text
+assert 'factura proforma' in text.lower() and 'Fecha de emisión' in text, text
 english_payload = {'order_uuid': 'a7d978fe-42e6-41f0-882e-b751c45bdd61',
     'company': 'Empresa de prueba', 'contactName': 'Contacto sintético',
     'email': 'english-quote@example.invalid', 'phone': '',
@@ -70,7 +70,7 @@ english_pdf = execute('bridge_render_proforma', [english_payload['order_uuid'], 
 english_bytes = base64.b64decode(english_pdf['pdf_base64'])
 assert english_bytes.startswith(b'%PDF') and english_pdf['order_id'] == existing['order_id']
 english_text = ' '.join(page.extract_text() for page in PdfFileReader(io.BytesIO(english_bytes)).pages)
-assert existing['order_name'] in english_text and 'Factura' in english_text and 'Fecha' in english_text, english_text
+assert existing['order_name'] in english_text and 'factura proforma' in english_text.lower() and 'Fecha de emisión' in english_text, english_text
 assert 'Pro-Forma Invoice' not in english_text and 'Issued Date' not in english_text, english_text
 print('Real native PDF verified: %s bytes, quote %s, Spanish notice and paid/free prices' % (len(data), quote['order_name']))
 print('Existing English-partner quote rendered via bridge-only Spanish native PDF: %s bytes' % len(english_bytes))
