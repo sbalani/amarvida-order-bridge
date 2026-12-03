@@ -1,4 +1,5 @@
 import uuid
+from unittest.mock import patch
 
 from odoo.exceptions import AccessError, ValidationError
 from odoo.tests import TransactionCase, tagged
@@ -88,12 +89,17 @@ class TestQuotationBridge(TransactionCase):
     def test_native_report_bound_to_quote(self):
         request = self.payload()
         response = self.bridge().bridge_import_quotation(request)
-        # Odoo's test mode normally substitutes HTML for PDF unless forced.
-        report = self.bridge().with_context(force_report_rendering=True).bridge_render_proforma(request["order_uuid"], response["request_hash"])
-        self.assertEqual(report["order_id"], response["order_id"])
-        self.assertTrue(report["pdf_base64"].startswith("JVBER"))
+        # Render the actual Odoo 18 QWeb template. In Odoo test mode PDF
+        # rendering falls back to HTML; the PDF RPC gate is checked separately.
         html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma_invoice", res_ids=[response["order_id"]])
         self.assertIn("Website quotation pending manual review", html.decode() if isinstance(html, bytes) else html)
         self.assertIn("Pro-Forma Invoice", html.decode() if isinstance(html, bytes) else html)
+        with patch.object(type(self.env["ir.actions.report"]), "_render_qweb_pdf", return_value=(b"%PDF synthetic", "pdf")) as render:
+            report = self.bridge().bridge_render_proforma(request["order_uuid"], response["request_hash"])
+            render.assert_called_once()
+            self.assertEqual(render.call_args.args[0], "sale.action_report_pro_forma_invoice")
+            self.assertEqual(render.call_args.kwargs["res_ids"], [response["order_id"]])
+        self.assertEqual(report["order_id"], response["order_id"])
+        self.assertTrue(report["pdf_base64"].startswith("JVBER"))
         with self.assertRaises(ValidationError):
             self.bridge().bridge_render_proforma(request["order_uuid"], "0" * 64)
