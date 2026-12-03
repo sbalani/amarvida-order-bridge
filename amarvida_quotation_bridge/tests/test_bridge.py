@@ -88,10 +88,12 @@ class TestQuotationBridge(TransactionCase):
     def test_native_report_bound_to_quote(self):
         request = self.payload()
         response = self.bridge().bridge_import_quotation(request)
-        report = self.bridge().bridge_render_proforma(request["order_uuid"], response["request_hash"])
+        # Odoo's test mode normally substitutes HTML for PDF unless forced.
+        report = self.bridge().with_context(force_report_rendering=True).bridge_render_proforma(request["order_uuid"], response["request_hash"])
         self.assertEqual(report["order_id"], response["order_id"])
         self.assertTrue(report["pdf_base64"].startswith("JVBER"))
         html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma_invoice", res_ids=[response["order_id"]])
         self.assertIn("Website quotation pending manual review", html.decode() if isinstance(html, bytes) else html)
+        self.assertIn("Pro-Forma Invoice", html.decode() if isinstance(html, bytes) else html)
         with self.assertRaises(ValidationError):
             self.bridge().bridge_render_proforma(request["order_uuid"], "0" * 64)
