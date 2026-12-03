@@ -103,6 +103,8 @@ class SaleOrder(models.Model):
         module = self.env["ir.module.module"].sudo().search([
             ("name", "=", "amarvida_quotation_bridge"), ("state", "=", "installed")], limit=1)
         report = self.env.ref(BRIDGE_REPORT, raise_if_not_found=False)
+        if report:
+            report = report.sudo()  # scoped metadata read after bridge authorization
         if not module or module.latest_version != BRIDGE_VERSION or not report or report.report_name != "amarvida_quotation_bridge.report_bridge_proforma":
             raise UserError("Bridge installation/version/report is not ready")
         return {"status": "ok", "version": BRIDGE_VERSION, "company_id": self.env.company.id,
