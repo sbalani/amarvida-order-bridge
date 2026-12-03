@@ -32,7 +32,11 @@ async function main() {
     assert.equal(code, 201);
     const odoo = await createOdoo({ url: 'http://127.0.0.1:8069', db: 'amarvida_bridge_synthetic',
       login: 'synthetic-bridge-http', password: 'synthetic-only-http-test' });
-    assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, approvedCountries: ['ES'] }), true);
+    const healthy = await odoo.health();
+    const bridgeConfig = { company_id: healthy.company_id, product_id: healthy.product_id,
+      pricelist_id: healthy.pricelist_id };
+    assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, bridgeConfig,
+      approvedCountries: ['ES'] }), true);
     const order = await db.collection('orderrequests').findOne({ accountId, reference });
     assert.equal(order.status, 'pending');
     assert.equal(order.subtotalCents, 38409);
@@ -47,7 +51,8 @@ async function main() {
     await db.collection('orderrequests').insertOne({ ...legacyFields, reference: legacyReference,
       idempotencyKey: randomUUID(), email: 'legacy@example.invalid', country: 'España',
       createdAt: new Date(Date.now() + 1000) });
-    assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, approvedCountries: ['ES'] }), true);
+    assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, bridgeConfig,
+      approvedCountries: ['ES'] }), true);
     const legacy = await db.collection('orderrequests').findOne({ accountId, reference: legacyReference });
     assert.equal(legacy.status, 'pending');
     assert.equal(legacy.bridge.state, 'ready');
@@ -57,6 +62,8 @@ async function main() {
       MONGODB_URI: uri, MONGODB_DB: name, RATE_HASH_KEY: 'synthetic-only-rate-key-with-32-characters',
       OPERATOR_TOKEN: 'synthetic-only-operator-token-32-characters', PORT: '0',
       WORKER_ENABLED: 'true', ODOO_URL: 'http://127.0.0.1:8069', ODOO_DB: 'amarvida_bridge_synthetic',
+      ODOO_COMPANY_ID: String(bridgeConfig.company_id), ODOO_PRODUCT_ID: String(bridgeConfig.product_id),
+      ODOO_PRICELIST_ID: String(bridgeConfig.pricelist_id),
       ODOO_LOGIN: 'synthetic-bridge-http', ODOO_PASSWORD: 'synthetic-only-http-test' });
     await new Promise(resolve => app.server.once('listening', resolve));
     let healthy = false;

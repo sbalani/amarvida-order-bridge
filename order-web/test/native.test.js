@@ -4,10 +4,14 @@ const { MongoClient, ObjectId } = require('mongodb');
 const http = require('node:http');
 const { randomUUID } = require('node:crypto');
 const { migrate, assertHealthy } = require('../migration');
-const { submit, claim, workOne, parseOrder, assertAccountActive } = require('../lib');
+const { submit, claim, workOne, postalReviewRequired, parseOrder, assertAccountActive } = require('../lib');
 const { listen } = require('../server');
 const { main: appOperation } = require('../ops');
 const SECRET = 'synthetic-only-32-character-hmac-test';
+const bridgeConfig = { company_id: 1, product_id: 6, pricelist_id: 1 };
+const guardedOdoo = () => ({ health: async () => ({ status: 'ok', version: '18.0.1.4.0', currency: 'EUR', ...bridgeConfig }),
+  reconcile: async () => { throw new Error('Postal hold must not call Odoo reconcile'); },
+  importQuotation: async () => { throw new Error('Postal hold must not import Odoo quote'); } });
 const submitOrder = ({ db, accountId, ip, body: payload }) => submit({ db, accountId, ip, rateSecret: SECRET, body: payload });
 
 async function seedView(db, accountId) {
@@ -64,6 +68,15 @@ test('invalid input, unknown countries and missing terms fail before writing', (
   for (const change of [{ termsAccepted: false }, { website: 'bot' }, { boxes: 101 },
     { country: 'Inventado' }, { price: 0 }, { address: '' }]) {
     assert.throws(() => parseOrder({ ...body(), ...change }));
+  }
+});
+
+test('mainland and Balearics pass postal precheck; held destinations do not', () => {
+  for (const postal of ['01001', '07001', '28001', '50001']) {
+    assert.equal(postalReviewRequired('ES', postal), false);
+  }
+  for (const postal of ['abcde', '1234', '00001', '53001', '35001', '38001', '51001', '52001']) {
+    assert.equal(postalReviewRequired('ES', postal), true);
   }
 });
 
@@ -178,7 +191,7 @@ test('real replica set: email/day and account-global/day budgets reject excess w
   } finally { await db.dropDatabase(); await client.close(); }
 });
 
-test('real replica set: worker reclaims lease, gates tax destination and never prepares mail by default', async () => {
+test('real Mongo: hold invalid Spanish postal/province before import, keeping durable pending orders', async () => {
   const client = new MongoClient(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/?replicaSet=rs0');
   await client.connect();
   const db = client.db(`amarvida_synthetic_${randomUUID().replaceAll('-', '')}`);
@@ -186,13 +199,17 @@ test('real replica set: worker reclaims lease, gates tax destination and never p
   try {
     await seedView(db, accountId);
     await migrate(db);
-    const request = body();
-    await submitOrder({ db, accountId, ip: 'synthetic-hash', body: request });
-    assert.equal(await workOne({ db, accountId, owner: 'one', odoo: {}, approvedCountries: [] }), false);
-    const failed = await db.collection('orderrequests').findOne({ accountId });
-    assert.equal(failed.bridge.state, 'manual_reconcile');
-    assert.equal(failed.bridge.mailOutbox, undefined);
-    assert.equal(failed.status, 'pending');
+    for (const [index, postalCode] of ['abcde', '1234', '00001', '53001', '35001', '38001', '51001', '52001'].entries()) {
+      const request = { ...body(), postalCode, email: `postal${index}@example.invalid` };
+      await submitOrder({ db, accountId, ip: `synthetic-ip-${index}`, body: request });
+      assert.equal(await workOne({ db, accountId, owner: 'one', odoo: guardedOdoo(), bridgeConfig,
+        approvedCountries: ['ES'] }), false);
+      const failed = await db.collection('orderrequests').findOne({ accountId, idempotencyKey: request.idempotencyKey });
+      assert.equal(failed.bridge.state, 'manual_reconcile');
+      assert.equal(failed.bridge.mailOutbox, undefined);
+      assert.equal(failed.status, 'pending');
+    }
+    assert.equal(await db.collection('orderrequests').countDocuments({ accountId }), 8);
   } finally { await db.dropDatabase(); await client.close(); }
 });
 

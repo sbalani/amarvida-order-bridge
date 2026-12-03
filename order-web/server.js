@@ -5,7 +5,7 @@ const path = require('node:path');
 const { MongoClient, ObjectId } = require('mongodb');
 const { parseOrder, submit, workOne, assertAccountActive, AccountInactive, SENDER_HOST } = require('./lib');
 const { migrate, assertHealthy } = require('./migration');
-const { createOdoo } = require('./odoo');
+const { createOdoo, assertBridgeReady } = require('./odoo');
 
 function clientIp(req, trustedProxies) {
   const peer = req.socket.remoteAddress;
@@ -38,6 +38,8 @@ async function listen(config = process.env) {
   let interval;
   let odoo;
   let workerStopped = false;
+  const bridgeConfig = { company_id: config.ODOO_COMPANY_ID,
+    product_id: config.ODOO_PRODUCT_ID, pricelist_id: config.ODOO_PRICELIST_ID };
   const server = http.createServer(async (req, res) => {
     const respond = (code, data) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
@@ -50,7 +52,8 @@ async function listen(config = process.env) {
         await assertHealthy(db);
         await assertAccountActive(db, accountId);
         if (config.WORKER_ENABLED === 'true') {
-          if (workerStopped || !odoo || !(await odoo.health())?.server_version) throw new Error('Worker unavailable');
+          if (workerStopped || !odoo) throw new Error('Worker unavailable');
+          await assertBridgeReady(odoo, bridgeConfig);
         }
         respond(200, { status: 'ok' });
       } catch { respond(503, { status: 'unavailable' }); }
@@ -119,7 +122,7 @@ async function listen(config = process.env) {
         await assertAccountActive(db, accountId);
         odoo ||= await createOdoo({ url: config.ODOO_URL, db: config.ODOO_DB,
           login: config.ODOO_LOGIN, password: config.ODOO_PASSWORD });
-        await workOne({ db, accountId, owner, odoo, approvedCountries: countries,
+        await workOne({ db, accountId, owner, odoo, bridgeConfig, approvedCountries: countries,
           prepareMail: config.MAIL_PREPARE_ENABLED === 'true', sender: config.VERIFIED_SENDER || '',
           replyTo: config.REPLY_TO || '' });
       } catch (error) {

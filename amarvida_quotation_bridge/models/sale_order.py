@@ -14,6 +14,8 @@ from odoo.exceptions import AccessError, UserError, ValidationError
 
 
 GROUP = "amarvida_quotation_bridge.group_quotation_bridge"
+BRIDGE_VERSION = "18.0.1.4.0"
+BRIDGE_REPORT = "amarvida_quotation_bridge.action_report_bridge_proforma"
 CONSTRAINT = "sale_order_amarvida_external_order_company_uuid_uniq"
 EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 NOTE = "Presupuesto pendiente de revisión comercial. Disponibilidad y envío pendientes de confirmar."
@@ -89,7 +91,22 @@ class SaleOrder(models.Model):
             or pricelist.currency_id.name != "EUR"
         ):
             raise UserError("Bridge product/pricelist configuration must be reviewed")
+        if not self.env["res.lang"].sudo()._lang_get("es_ES"):
+            raise UserError("Spanish es_ES language and translations must be installed")
         return product, pricelist
+
+    @api.model
+    def bridge_health(self):
+        """Authenticated read-only metadata; never return contact or quotation data."""
+        self._bridge_authorize()
+        product, pricelist = self._bridge_config()
+        module = self.env["ir.module.module"].sudo().search([
+            ("name", "=", "amarvida_quotation_bridge"), ("state", "=", "installed")], limit=1)
+        report = self.env.ref(BRIDGE_REPORT, raise_if_not_found=False)
+        if not module or module.latest_version != BRIDGE_VERSION or not report or report.report_name != "amarvida_quotation_bridge.report_bridge_proforma":
+            raise UserError("Bridge installation/version/report is not ready")
+        return {"status": "ok", "version": BRIDGE_VERSION, "company_id": self.env.company.id,
+                "product_id": product.id, "pricelist_id": pricelist.id, "currency": "EUR"}
 
     @api.model
     def _bridge_payload(self, payload):
@@ -197,14 +214,15 @@ class SaleOrder(models.Model):
         # Public email is not identity proof: create a separate review contact.
         # A duplicate import finds the existing quotation before reaching here.
         Partner = self.env["res.partner"].sudo()
-        common = {"company_id": self.env.company.id, "country_id": country.id,
+        common = {"company_id": self.env.company.id, "country_id": country.id, "lang": "es_ES",
                   "street": values["address"], "zip": values["postalCode"], "city": values["city"]}
         buyer = Partner.create({"name": values["company"] or values["contactName"],
                                 "is_company": bool(values["company"]), "email": values["email"],
                                 "phone": values["phone"], **common})
         if values["company"]:
             Partner.create({"name": values["contactName"], "type": "contact", "parent_id": buyer.id,
-                            "email": values["email"], "phone": values["phone"], "company_id": self.env.company.id})
+                            "email": values["email"], "phone": values["phone"], "lang": "es_ES",
+                            "company_id": self.env.company.id})
         invoice = Partner.create({"name": values["company"] or values["contactName"],
                                   "type": "invoice", "parent_id": buyer.id, **common})
         delivery = Partner.create({"name": values["company"] or values["contactName"],
@@ -312,7 +330,8 @@ class SaleOrder(models.Model):
         order = self.sudo().browse(result["order_id"])
         if order.state not in ("draft", "sent"):
             raise UserError("Quotation requires manual review")
-        pdf, _ = self.env["ir.actions.report"].sudo()._render_qweb_pdf("sale.action_report_pro_forma_invoice", res_ids=order.ids)
+        self.bridge_health()
+        pdf, _ = self.env["ir.actions.report"].sudo()._render_qweb_pdf(BRIDGE_REPORT, res_ids=order.ids)
         if not pdf or not pdf.startswith(b"%PDF"):
             raise UserError("Native proforma rendering failed")
         return {"order_id": order.id, "order_uuid": order_uuid, "request_hash": request_hash,

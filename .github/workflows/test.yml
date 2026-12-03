@@ -55,7 +55,7 @@ jobs:
             -v "$PWD:/mnt/extra-addons:ro" \
             odoo:18.0 odoo \
             --db_host=127.0.0.1 --db_port=5432 --db_user=odoo --db_password=odoo_test_only \
-            -d amarvida_bridge_synthetic -i amarvida_quotation_bridge,stock --without-demo=all \
+            -d amarvida_bridge_synthetic -i amarvida_quotation_bridge,stock --load-language=es_ES --without-demo=all \
             --test-enable --test-tags /amarvida_quotation_bridge:TestQuotationBridge --stop-after-init \
             --log-level=test 2>&1 | tee odoo-test.log
           ! grep -Eq '(FAIL:|ERROR:|[1-9][0-9]* failed|[1-9][0-9]* error\(s\))' odoo-test.log

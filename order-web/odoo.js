@@ -1,3 +1,18 @@
+const BRIDGE_VERSION = '18.0.1.4.0';
+
+async function assertBridgeReady(odoo, config) {
+  const expected = ['company_id', 'product_id', 'pricelist_id'];
+  if (!config || expected.some(key => !Number.isSafeInteger(Number(config[key])) || Number(config[key]) < 1)) {
+    throw new Error('Configured Odoo company/product/pricelist IDs required');
+  }
+  const health = await odoo.health();
+  if (!health || health.status !== 'ok' || health.version !== BRIDGE_VERSION || health.currency !== 'EUR' ||
+      expected.some(key => health[key] !== Number(config[key]))) {
+    throw new Error('Odoo bridge version or offer mapping mismatch');
+  }
+  return health;
+}
+
 async function createOdoo(config) {
   const url = new URL(config.url);
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname))) {
@@ -30,4 +45,4 @@ async function createOdoo(config) {
     renderProforma: (uuid, hash) => execute('bridge_render_proforma', [uuid, hash]),
   };
 }
-module.exports = { createOdoo };
+module.exports = { createOdoo, assertBridgeReady, BRIDGE_VERSION };

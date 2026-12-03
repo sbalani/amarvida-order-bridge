@@ -1,6 +1,6 @@
 {
     "name": "AmarVida quotation bridge",
-    "version": "18.0.1.3.0",
+    "version": "18.0.1.4.0",
     "category": "Sales",
     "summary": "Review-only, idempotent website quotation intake",
     "depends": ["sale"],

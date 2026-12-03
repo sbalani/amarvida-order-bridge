@@ -12,6 +12,7 @@ class TestQuotationBridge(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.assertTrue(cls.env["res.lang"]._lang_get("es_ES"))
         cls.company = cls.env.company
         eur = cls.env.ref("base.EUR")
         cls.company.currency_id = eur
@@ -62,6 +63,10 @@ class TestQuotationBridge(TransactionCase):
         self.assertEqual(order.partner_invoice_id.zip, "28001")
         self.assertEqual(order.partner_shipping_id.country_id.code, "ES")
         self.assertEqual(order.partner_id.name, "Synthetic buyer SL")
+        self.assertEqual(order.partner_id.lang, "es_ES")
+        self.assertEqual(order.partner_invoice_id.lang, "es_ES")
+        self.assertEqual(order.partner_shipping_id.lang, "es_ES")
+        self.assertTrue(all(p.lang == "es_ES" for p in order.partner_id.child_ids))
         self.assertEqual(order.amarvida_customer_notes, "Entrega a revisar")
         self.assertEqual(order.fiscal_position_id, self.env["account.fiscal.position"]._get_fiscal_position(order.partner_id, order.partner_shipping_id))
         self.assertEqual(self.bridge().bridge_reconcile_quotation(request["order_uuid"], first["request_hash"]), first)
@@ -194,6 +199,17 @@ class TestQuotationBridge(TransactionCase):
         })
         with self.assertRaises(AccessError):
             self.env["sale.order"].with_user(outsider).bridge_import_quotation(self.payload())
+        with self.assertRaises(AccessError):
+            self.env["sale.order"].with_user(outsider).bridge_health()
+
+    def test_bridge_health_is_read_only_metadata_and_fails_closed(self):
+        result = self.bridge().bridge_health()
+        self.assertEqual(result, {"status": "ok", "version": "18.0.1.4.0",
+            "company_id": self.company.id, "product_id": self.product.id,
+            "pricelist_id": self.pricelist.id, "currency": "EUR"})
+        self.pricelist.active = False
+        with self.assertRaises(UserError):
+            self.bridge().bridge_health()
 
     def test_portal_bridge_denied_generic_unrelated_models(self):
         sale = self.env["sale.order"].with_user(self.bridge_user)
@@ -251,9 +267,14 @@ class TestQuotationBridge(TransactionCase):
     def test_native_spanish_proforma_html(self):
         request = self.payload()
         response = self.bridge().bridge_import_quotation(request)
-        html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma_invoice", [response["order_id"]])
+        quote = self.env["sale.order"].browse(response["order_id"])
+        quote.partner_id.lang = "en_US"  # Existing approved quote may have English customer language.
+        html, _ = self.env["ir.actions.report"]._render_qweb_html(
+            "amarvida_quotation_bridge.action_report_bridge_proforma", [response["order_id"]])
         text = html.decode() if isinstance(html, bytes) else html
         self.assertIn("Presupuesto pendiente de revisión comercial", text)
         self.assertIn(response["order_name"], text)
+        self.assertNotIn("Pro-Forma Invoice", text)
+        self.assertNotIn("Issued Date", text)
         with self.assertRaises(ValidationError):
             self.bridge().bridge_render_proforma(request["order_uuid"], "0" * 64)

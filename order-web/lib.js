@@ -1,11 +1,19 @@
 const { createHash, createHmac, randomUUID } = require('node:crypto');
 const { ObjectId } = require('mongodb');
 const { canonicalRequest, reconcileOrImport, verifyProforma, retryDecision } = require('../integration/quotation-contract');
+const { assertBridgeReady } = require('./odoo');
 
 const OFFER = 'mango-1mas1';
 const TERMS = 'pedido-2026-12';
 const SENDER_HOST = 'https://pedido.amarvidamango.com';
 const FIELDS = ['company', 'contactName', 'email', 'phone', 'address', 'postalCode', 'city', 'country', 'notes', 'boxes'];
+
+function postalReviewRequired(country, postalCode) {
+  if (country !== 'ES') return false;
+  if (!/^\d{5}$/.test(postalCode)) return true;
+  const province = Number(postalCode.slice(0, 2));
+  return province < 1 || province > 52 || [35, 38, 51, 52].includes(province);
+}
 
 function parseOrder(body) {
   if (!body || typeof body !== 'object' || Array.isArray(body) ||
@@ -90,8 +98,9 @@ async function claim(db, accountId, owner, now = new Date()) {
   { sort: { createdAt: 1 }, returnDocument: 'after' });
 }
 
-async function workOne({ db, accountId, owner, odoo, approvedCountries = [], prepareMail = false, sender = '', replyTo = '', now = new Date() }) {
+async function workOne({ db, accountId, owner, odoo, bridgeConfig, approvedCountries = [], prepareMail = false, sender = '', replyTo = '', now = new Date() }) {
   await assertAccountActive(db, accountId);
+  await assertBridgeReady(odoo, bridgeConfig);
   const order = await claim(db, accountId, owner, now);
   if (!order) return false;
   const match = { _id: order._id, accountId, 'bridge.owner': owner, 'bridge.version': order.bridge.version, 'bridge.state': 'processing' };
@@ -104,6 +113,9 @@ async function workOne({ db, accountId, owner, odoo, approvedCountries = [], pre
     const raw = { order_uuid: order.reference, ...Object.fromEntries(FIELDS.map(k => [k, order[k] ?? ''])) };
     const { payload } = canonicalRequest(raw);
     if (!approvedCountries.includes(payload.country)) throw Object.assign(new Error('Destino o impuestos pendientes de revisión'), { permanent: true });
+    if (postalReviewRequired(payload.country, payload.postalCode)) {
+      throw Object.assign(new Error('Código postal: revisión fiscal y de entrega necesaria'), { permanent: true });
+    }
     const quote = await reconcileOrImport(odoo, payload);
     const pdf = await odoo.renderProforma(order.reference, quote.request_hash);
     const bytes = verifyProforma(pdf, quote);
@@ -131,4 +143,4 @@ async function workOne({ db, accountId, owner, odoo, approvedCountries = [], pre
   }
 }
 
-module.exports = { parseOrder, submit, claim, workOne, rateKeys, assertAccountActive, AccountInactive, SENDER_HOST, ObjectId };
+module.exports = { parseOrder, submit, claim, workOne, postalReviewRequired, rateKeys, assertAccountActive, AccountInactive, SENDER_HOST, ObjectId };

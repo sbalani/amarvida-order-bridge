@@ -1,5 +1,8 @@
 <odoo>
     <template id="bridge_proforma_notice" inherit_id="sale.report_saleorder_document">
+        <xpath expr="//t[@t-set='doc' and contains(@t-value, 'doc.partner_id.lang')]" position="attributes">
+            <attribute name="t-value">doc.with_context(lang='es_ES' if doc.amarvida_external_uuid and doc.env.context.get('amarvida_bridge_report') else doc.partner_id.lang)</attribute>
+        </xpath>
         <xpath expr="//div[@id='informations']" position="before">
             <div t-if="doc.amarvida_external_uuid" class="alert alert-warning">
                 Presupuesto pendiente de revisión comercial. Disponibilidad y envío pendientes de confirmar.
@@ -7,4 +10,21 @@
             </div>
         </xpath>
     </template>
+    <template id="report_bridge_proforma">
+        <t t-call="web.html_container">
+            <t t-set="is_pro_forma" t-value="True"/>
+            <t t-set="docs" t-value="docs.with_context(amarvida_bridge_report=True, lang='es_ES')"/>
+            <t t-foreach="docs" t-as="doc">
+                <t t-call="sale.report_saleorder_document" t-lang="'es_ES'"/>
+            </t>
+        </t>
+    </template>
+    <record id="action_report_bridge_proforma" model="ir.actions.report">
+        <field name="name">AmarVida PRO-FORMA</field>
+        <field name="model">sale.order</field>
+        <field name="report_type">qweb-pdf</field>
+        <field name="report_name">amarvida_quotation_bridge.report_bridge_proforma</field>
+        <field name="report_file">amarvida_quotation_bridge.report_bridge_proforma</field>
+        <field name="groups_id" eval="[(4, ref('amarvida_quotation_bridge.group_quotation_bridge'))]"/>
+    </record>
 </odoo>
