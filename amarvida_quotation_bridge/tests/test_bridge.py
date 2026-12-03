@@ -12,7 +12,8 @@ class TestQuotationBridge(TransactionCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.assertTrue(cls.env["res.lang"]._lang_get("es_ES"))
+        if not cls.env["res.lang"]._lang_get("es_ES"):
+            raise AssertionError("Synthetic Odoo must install es_ES translations")
         cls.company = cls.env.company
         eur = cls.env.ref("base.EUR")
         cls.company.currency_id = eur
