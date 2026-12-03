@@ -18,7 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Node integration contract tests
-        run: node --test integration/quotation-contract.test.js
+        run: |
+          node --check order-web/test/worker-smoke.js
+          node --test integration/quotation-contract.test.js
       - name: Synthetic Mongo replica set and order service tests
         run: |
           docker run -d --name amarvida-mongo-ci --network host mongo:8 --replSet rs0 --bind_ip_all

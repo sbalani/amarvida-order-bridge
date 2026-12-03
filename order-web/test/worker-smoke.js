@@ -66,17 +66,17 @@ async function main() {
       ODOO_PRICELIST_ID: String(bridgeConfig.pricelist_id),
       ODOO_LOGIN: 'synthetic-bridge-http', ODOO_PASSWORD: 'synthetic-only-http-test' });
     await new Promise(resolve => app.server.once('listening', resolve));
-    let healthy = false;
+    let workerReady = false;
     for (let attempt = 0; attempt < 12; attempt++) {
       const response = await fetch(`http://127.0.0.1:${app.server.address().port}/healthz`);
       if (response.status === 200) {
         assert.deepEqual(await response.json(), { status: 'ok' });
-        healthy = true;
+        workerReady = true;
         break;
       }
       await new Promise(resolve => setTimeout(resolve, 1000));
     }
-    assert.equal(healthy, true, 'Worker-enabled health requires Odoo auth and version check');
+    assert.equal(workerReady, true, 'Worker-enabled health requires Odoo auth and version check');
     const url = `http://127.0.0.1:${app.server.address().port}/internal/orders/${reference}/pdf`;
     const headers = { authorization: 'Bearer synthetic-only-operator-token-32-characters',
       'x-request-hash': order.bridge.quote.requestHash };
