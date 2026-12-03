@@ -1,0 +1,58 @@
+// Run in CI only: synthetic Mongo replica set + committed synthetic Odoo HTTP.
+const assert = require('node:assert/strict');
+const { MongoClient, ObjectId, Binary } = require('mongodb');
+const { randomUUID } = require('node:crypto');
+const { migrate, assertHealthy } = require('../migration');
+const { submit, workOne } = require('../lib');
+const { listen } = require('../server');
+const { createOdoo } = require('../odoo');
+
+async function main() {
+  const uri = process.env.MONGODB_URI;
+  if (!uri) throw new Error('Synthetic Mongo URI required');
+  const client = new MongoClient(uri);
+  await client.connect();
+  const name = `amarvida_synthetic_${randomUUID().replaceAll('-', '')}`;
+  const db = client.db(name);
+  const accountId = new ObjectId();
+  let app;
+  try {
+    await migrate(db); await assertHealthy(db);
+    const body = { company: 'Empresa sintética', contactName: 'Contacto sintético',
+      email: 'worker@example.invalid', phone: '', address: 'Calle Ficticia 4', postalCode: '28001',
+      city: 'Madrid', country: 'España', notes: '', boxes: 7, website: '', termsAccepted: true,
+      idempotencyKey: randomUUID() };
+    const { reference, code } = await submit({ client, db, accountId, ip: 'synthetic-only-ip-hash', body });
+    assert.equal(code, 201);
+    const odoo = await createOdoo({ url: 'http://127.0.0.1:8069', db: 'amarvida_bridge_synthetic',
+      login: 'synthetic-bridge-http', password: 'synthetic-only-http-test' });
+    assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, approvedCountries: ['ES'] }), true);
+    const order = await db.collection('orderrequests').findOne({ accountId, reference });
+    assert.equal(order.status, 'pending');
+    assert.equal(order.subtotalCents, 38409);
+    assert.equal(order.bridge.state, 'ready');
+    assert.equal(order.bridge.quote.name.startsWith('S'), true);
+    assert.equal(order.bridge.mailOutbox, undefined); // default-off; no send transport exists
+    assert.equal(order.bridge.pdf instanceof Binary, true);
+    assert.equal(order.bridge.pdf.buffer.subarray(0, 4).toString(), '%PDF');
+    assert.equal((await odoo.reconcile(reference, order.bridge.quote.requestHash)).order_id, order.bridge.quote.id);
+    app = await listen({ PUBLIC_ORIGIN: 'https://pedido.amarvidamango.com', ACCOUNT_ID: accountId.toHexString(),
+      MONGODB_URI: uri, MONGODB_DB: name, RATE_HASH_KEY: 'synthetic-only-rate-key-with-32-characters',
+      OPERATOR_TOKEN: 'synthetic-only-operator-token-32-characters', PORT: '0' });
+    await new Promise(resolve => app.server.once('listening', resolve));
+    const url = `http://127.0.0.1:${app.server.address().port}/internal/orders/${reference}/pdf`;
+    const headers = { authorization: 'Bearer synthetic-only-operator-token-32-characters',
+      'x-request-hash': order.bridge.quote.requestHash };
+    assert.equal((await fetch(url)).status, 404);
+    assert.equal((await fetch(url, { headers: { ...headers, 'x-request-hash': '0'.repeat(64) } })).status, 404);
+    const pdf = await fetch(url, { headers });
+    assert.equal(pdf.status, 200);
+    assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0, 4).toString(), '%PDF');
+    console.log('Synthetic Mongo + Odoo worker verified real private PDF; mail off');
+  } finally {
+    if (app) await app.close();
+    await db.dropDatabase();
+    await client.close();
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });
