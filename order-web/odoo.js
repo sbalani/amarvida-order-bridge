@@ -39,7 +39,7 @@ async function createOdoo(config) {
   if (!Number.isInteger(uid) || uid < 1) throw new Error('Odoo authentication failed');
   const execute = (method, args) => rpc('object', 'execute_kw', [config.db, uid, config.password, 'sale.order', method, args, {}]);
   return {
-    health: () => rpc('common', 'version', []),
+    health: () => execute('bridge_health', []),
     reconcile: (uuid, hash) => execute('bridge_reconcile_quotation', [uuid, hash]),
     importQuotation: payload => execute('bridge_import_quotation', [payload]),
     renderProforma: (uuid, hash) => execute('bridge_render_proforma', [uuid, hash]),

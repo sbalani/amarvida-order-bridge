@@ -1,0 +1,213 @@
+import io
+import json
+import os
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+
+from gateway import policy
+from gateway.wrapper import Gateway, GatewayError
+
+
+class TestPolicy(unittest.TestCase):
+    def test_exact_forced_commands(self):
+        for value in policy.SIMPLE:
+            self.assertEqual(policy.command(value), (value, None))
+        sha = "a" * 40
+        self.assertEqual(policy.command(f"release {sha}"), ("release", sha))
+        self.assertEqual(policy.command(f"rollback {sha}"), ("rollback", sha))
+        for value in ("", "shell", "docker ps", "release a", "release " + "A" * 40,
+                      "release " + sha + " extra", "release  " + sha, "migrate;whoami",
+                      "logs --tail=500", " health", "health\nstatus", "db-check /etc/passwd"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                policy.command(value)
+
+    def test_only_api_image_can_change(self):
+        document = {"services": {"api": {"image": "amarvida-pedido:" + "a" * 40,
+            "networks": ["mailcheap-private"], "environment": {"WORKER_ENABLED": "false", "MAIL_PREPARE_ENABLED": "false"}},
+            "edge": {"image": "edge:unchanged"}}}
+        changed = json.loads(policy.compose_image(json.dumps(document), "b" * 40))
+        self.assertEqual(changed["services"]["api"]["image"], "amarvida-pedido:" + "b" * 40)
+        changed["services"]["api"]["image"] = document["services"]["api"]["image"]
+        self.assertEqual(changed, document)
+        for bad in ({"privileged": True}, {"volumes": ["/var/run/docker.sock:/var/run/docker.sock"]},
+                    {"ports": ["8080:8080"]}, {"network_mode": "host"}, {"user": "root"},
+                    {"environment": {"WORKER_ENABLED": "true", "MAIL_PREPARE_ENABLED": "false"}},
+                    {"networks": ["outside"]}, {"image": "other:latest"}):
+            sample = json.loads(json.dumps(document))
+            sample["services"]["api"].update(bad)
+            with self.assertRaises(ValueError):
+                policy.compose_image(json.dumps(sample), "b" * 40)
+
+    def test_archive_rejects_paths_symlinks_devices_and_size(self):
+        def pack(name, kind=tarfile.REGTYPE, content=b"safe"):
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w") as archive:
+                member = tarfile.TarInfo(name)
+                member.type = kind
+                member.size = len(content) if kind == tarfile.REGTYPE else 0
+                if kind == tarfile.SYMTYPE:
+                    member.linkname = "/etc/passwd"
+                archive.addfile(member, io.BytesIO(content) if kind == tarfile.REGTYPE else None)
+            return stream.getvalue()
+        with tempfile.TemporaryDirectory() as root:
+            for idx, (name, kind) in enumerate((("../../etc/passwd", tarfile.REGTYPE),
+                    ("/opt/amarvida-pedido/evil", tarfile.REGTYPE),
+                    ("order-web/link", tarfile.SYMTYPE),
+                    ("order-web/device", tarfile.CHRTYPE),
+                    ("outside/file", tarfile.REGTYPE))):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    policy.safe_archive(pack(name, kind), Path(root) / str(idx))
+            destination = Path(root) / "valid"
+            policy.safe_archive(pack("order-web/package.json"), destination)
+            self.assertEqual((destination / "order-web/package.json").read_bytes(), b"safe")
+            with self.assertRaises(ValueError):
+                policy.safe_archive(pack("order-web/package.json"), destination)
+            with self.assertRaises(ValueError):
+                policy.safe_archive(b"x" * (policy.MAX_ARCHIVE + 1), Path(root) / "large")
+
+    def test_native_ci_must_match_exact_sha_and_app(self):
+        sha = "a" * 40
+        success = {"head_sha": sha, "name": "test", "status": "completed",
+                   "conclusion": "success", "app": {"id": 15368}}
+        policy.check_runs({"check_runs": [success]}, sha)
+        for change in ({"head_sha": "b" * 40}, {"conclusion": "failure"},
+                       {"status": "queued"}, {"app": {"id": 1}}, {"name": "unrelated"}):
+            with self.assertRaises(ValueError):
+                policy.check_runs({"check_runs": [{**success, **change}]}, sha)
+
+    def test_logs_are_metadata_only(self):
+        result = policy.redacted_log_counts("customer@example.invalid\nERROR password=secret\nWARNING token=secret")
+        self.assertEqual(result, {"lines": 3, "errors": 1, "warnings": 1})
+        self.assertNotIn("secret", json.dumps(result))
+
+
+class TestGateway(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name) / "app"
+        self.base.mkdir(mode=0o700)
+        (self.base / "config").mkdir(mode=0o700)
+        (self.base / "releases").mkdir(mode=0o700)
+        (self.base / "repo.git").mkdir(mode=0o700)
+        self.old = "a" * 40
+        self.new = "b" * 40
+        self.compose = {"services": {"api": {"image": "amarvida-pedido:" + self.old,
+            "networks": ["mailcheap-private"],
+            "environment": {"WORKER_ENABLED": "false", "MAIL_PREPARE_ENABLED": "false"}},
+            "edge": {"image": "edge:untouched"}, "egress": {"image": "egress:untouched"}}}
+        self.write("compose.json", json.dumps(self.compose))
+        self.write("config/runtime.env", "WORKER_ENABLED=false\nMAIL_PREPARE_ENABLED=false\nMONGODB_URI=synthetic-secret\n")
+        self.write("config/Dockerfile.approved", "FROM node:24-alpine\nUSER node\n")
+        self.write("config/deploy-state.json", json.dumps({"active": self.old, "previous": None}))
+        self.write("repo.git/config", "[remote \"origin\"]\n")
+        self.commands = []
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            member = tarfile.TarInfo("order-web/package.json")
+            member.size = 2
+            tar.addfile(member, io.BytesIO(b"{}"))
+        self.archive = archive.getvalue()
+
+        def fake_runner(args, binary=False):
+            self.commands.append(args)
+            if binary:
+                return self.archive
+            if args[:2] == ["git", "--git-dir"]:
+                if "config" in args:
+                    return policy.REPO + "\n"
+                if "rev-parse" in args:
+                    return self.new + "\n"
+            if args[:3] == ["docker", "image", "inspect"]:
+                return "node\n"
+            if "logs" in args:
+                return "customer@example.invalid\nERROR password=secret\n"
+            if args[-1] == "errors":
+                return '{"status":"ok","counts":{"manual_reconcile":0,"retry":0}}'
+            return "ok\n"
+
+        self.gateway = Gateway(self.base, owner=os.getuid(), runner=fake_runner,
+                               fetcher=lambda sha: {"check_runs": [{"head_sha": sha, "name": "test",
+                                   "status": "completed", "conclusion": "success", "app": {"id": 15368}}]})
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write(self, name, value):
+        path = self.base / name
+        path.write_text(value)
+        path.chmod(0o600)
+
+    def test_metadata_commands_and_rejected_origins(self):
+        self.assertEqual(self.gateway.run("status"), {"active": self.old, "previous": None})
+        self.assertEqual(self.gateway.run("logs"), {"lines": 2, "errors": 1, "warnings": 0})
+        self.assertEqual(self.gateway.run("errors")["counts"]["manual_reconcile"], 0)
+        self.assertEqual(self.gateway.run("db-check"), {"status": "ok", "command": "db-check"})
+        self.assertEqual(self.gateway.run("migrate"), {"status": "ok", "command": "migrate"})
+        self.assertEqual(self.gateway.run("release-check"), {"status": "ok", "command": "release-check"})
+        self.assertTrue(any(args[-1] == "bridge-check" for args in self.commands))
+        with self.assertRaises(ValueError):
+            self.gateway.run("docker ps")
+        with self.assertRaises(GatewayError):
+            self.gateway.run("rollback " + self.new)
+        self.assertEqual(self.compose["services"]["edge"]["image"], "edge:untouched")
+
+    def test_root_owned_path_and_flags_fail_closed(self):
+        (self.base / "config/runtime.env").chmod(0o644)
+        with self.assertRaises(GatewayError):
+            self.gateway.run("health")
+        (self.base / "config/runtime.env").chmod(0o600)
+        self.write("config/runtime.env", "WORKER_ENABLED=true\nMAIL_PREPARE_ENABLED=false\n")
+        with self.assertRaises(GatewayError):
+            self.gateway.run("health")
+        self.write("config/runtime.env", "WORKER_ENABLED=false\nMAIL_PREPARE_ENABLED=false\n")
+        (self.base / "config/runtime.env").unlink()
+        (self.base / "config/runtime.env").symlink_to(self.base / "config/deploy-state.json")
+        with self.assertRaises(GatewayError):
+            self.gateway.run("health")
+
+    def test_ci_gate_and_compose_release_rollback(self):
+        runner = self.gateway.runner
+        def unpromoted(args, binary=False):
+            if "rev-parse" in args and "18.0-production" in args[-1]:
+                return self.old + "\n"
+            return runner(args, binary=binary)
+        self.gateway.runner = unpromoted
+        with self.assertRaises(GatewayError):
+            self.gateway.run("release " + self.new)
+        self.gateway.runner = runner
+        self.gateway.fetcher = lambda _sha: {"check_runs": []}
+        with self.assertRaises(ValueError):
+            self.gateway.run("release " + self.new)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+        self.gateway.fetcher = lambda sha: {"check_runs": [{"head_sha": sha, "name": "test",
+            "status": "completed", "conclusion": "success", "app": {"id": 15368}}]}
+        self.assertEqual(self.gateway.run("release " + self.new)["status"], "ok")
+        changed = json.loads((self.base / "compose.json").read_text())
+        changed["services"]["api"]["image"] = self.compose["services"]["api"]["image"]
+        self.assertEqual(changed, self.compose)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text()),
+                         {"active": self.new, "previous": self.old})
+        self.assertFalse((self.base / "releases" / self.new).exists())
+        self.assertEqual(self.gateway.run("rollback " + self.old)["status"], "ok")
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+        self.assertTrue(all(isinstance(args, list) and args[0] in ("git", "docker") for args in self.commands))
+
+    def test_release_rejects_archive_link_without_promoting(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            member = tarfile.TarInfo("order-web/escape")
+            member.type = tarfile.SYMTYPE
+            member.linkname = "/etc/passwd"
+            tar.addfile(member)
+        self.archive = archive.getvalue()
+        with self.assertRaises(ValueError):
+            self.gateway.run("release " + self.new)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+        self.assertEqual(json.loads((self.base / "compose.json").read_text()), self.compose)
+        self.assertFalse(any(args[:2] == ["docker", "build"] for args in self.commands))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Node integration contract tests
         run: |
+          python3 -m unittest gateway.tests.test_policy
           node --check order-web/test/worker-smoke.js
           node --test integration/quotation-contract.test.js
       - name: Synthetic Mongo replica set and order service tests

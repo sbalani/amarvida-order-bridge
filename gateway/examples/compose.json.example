@@ -1,0 +1,17 @@
+{
+  "services": {
+    "api": {
+      "image": "amarvida-pedido:0000000000000000000000000000000000000000",
+      "env_file": "/opt/amarvida-pedido/config/runtime.env",
+      "networks": ["mailcheap-private"],
+      "environment": {
+        "WORKER_ENABLED": "false",
+        "MAIL_PREPARE_ENABLED": "false"
+      },
+      "read_only": true,
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges"]
+    }
+  },
+  "networks": {"mailcheap-private": {"external": true}}
+}

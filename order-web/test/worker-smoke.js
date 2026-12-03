@@ -6,6 +6,7 @@ const { migrate, assertHealthy } = require('../migration');
 const { submit, workOne } = require('../lib');
 const { listen } = require('../server');
 const { createOdoo } = require('../odoo');
+const { main: appOperation } = require('../ops');
 
 async function main() {
   const uri = process.env.MONGODB_URI;
@@ -35,6 +36,12 @@ async function main() {
     const healthy = await odoo.health();
     const bridgeConfig = { company_id: healthy.company_id, product_id: healthy.product_id,
       pricelist_id: healthy.pricelist_id };
+    assert.deepEqual(await appOperation('bridge-check', {
+      ODOO_URL: 'http://127.0.0.1:8069', ODOO_DB: 'amarvida_bridge_synthetic',
+      ODOO_LOGIN: 'synthetic-bridge-http', ODOO_PASSWORD: 'synthetic-only-http-test',
+      ODOO_COMPANY_ID: String(bridgeConfig.company_id), ODOO_PRODUCT_ID: String(bridgeConfig.product_id),
+      ODOO_PRICELIST_ID: String(bridgeConfig.pricelist_id),
+    }), { status: 'ok', command: 'bridge-check' });
     assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, bridgeConfig,
       approvedCountries: ['ES'] }), true);
     const order = await db.collection('orderrequests').findOne({ accountId, reference });

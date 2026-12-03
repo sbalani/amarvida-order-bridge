@@ -223,6 +223,9 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
   const appConfig = { MONGODB_URI: process.env.MONGODB_URI,
     MONGODB_DB: dbname, ACCOUNT_ID: accountId.toHexString() };
   assert.deepEqual(await appOperation('migrate', appConfig), { status: 'ok', command: 'migrate' });
+  assert.deepEqual(await appOperation('db-check', appConfig), { status: 'ok', command: 'db-check' });
+  assert.deepEqual(await appOperation('errors', appConfig), { status: 'ok', command: 'errors',
+    counts: { manual_reconcile: 0, retry: 0 } });
   const app = await listen({ PUBLIC_ORIGIN: 'https://pedido.amarvidamango.com', ACCOUNT_ID: accountId.toHexString(),
     MONGODB_URI: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/?replicaSet=rs0',
     MONGODB_DB: dbname, RATE_HASH_KEY: SECRET, PORT: '0',
