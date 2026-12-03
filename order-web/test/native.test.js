@@ -209,6 +209,9 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
   await new Promise(resolve => app.server.once('listening', resolve));
   const url = `http://127.0.0.1:${app.server.address().port}`;
   try {
+    const healthy = await fetch(`${url}/healthz`);
+    assert.equal(healthy.status, 200);
+    assert.deepEqual(await healthy.json(), { status: 'ok' });
     const page = await fetch(url);
     assert.equal(page.status, 200);
     assert.match(await page.text(), /3 pagadas y 3 gratis/);
@@ -225,9 +228,11 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
     assert.equal((await fetch(`${url}/internal/orders/${reference}/pdf`, { headers: { authorization: 'Bearer synthetic-only-operator-token-32-characters', 'x-request-hash': '0'.repeat(64) } })).status, 404);
     assert.equal((await post('https://pedido.amarvidamango.com', request)).status, 200);
     await app.client.db(dbname).collection('accounts').updateOne({ _id: accountId }, { $set: { status: 'paused' } });
+    assert.equal((await fetch(`${url}/healthz`)).status, 503);
     assert.equal((await post('https://pedido.amarvidamango.com', body())).status, 403);
     assert.equal((await fetch(`${url}/internal/bridges`, { headers: { authorization: 'Bearer synthetic-only-operator-token-32-characters' } })).status, 404);
     await app.client.db(dbname).collection('accounts').updateOne({ _id: accountId }, { $set: { status: 'active' } });
+    assert.equal((await fetch(`${url}/healthz`)).status, 200);
     const split = { ...body(), company: 'Compañía sintética',
       address: 'Dirección con acento', notes: 'Primera\r\nSegunda' };
     const encoded = Buffer.from(JSON.stringify(split));
@@ -247,5 +252,9 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
     assert.equal(saved.company, split.company);
     assert.equal(saved.address, split.address);
     assert.equal(saved.notes, 'Primera\nSegunda');
+    await app.client.db(dbname).collection('orderbridgemigrations').updateOne({}, { $set: { checksum: 'invalid' } });
+    const unavailable = await fetch(`${url}/healthz`);
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), { status: 'unavailable' });
   } finally { await app.client.db(dbname).dropDatabase(); await app.close(); }
 });

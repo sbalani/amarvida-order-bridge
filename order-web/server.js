@@ -35,12 +35,27 @@ async function listen(config = process.env) {
   catch (error) { await client.close(); throw error; }
   const page = await readFile(path.join(__dirname, 'index.html'));
   const proxy = (config.TRUSTED_PROXY_IPS || '').split(',').filter(Boolean);
+  let interval;
+  let odoo;
+  let workerStopped = false;
   const server = http.createServer(async (req, res) => {
     const respond = (code, data) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
         'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
       res.end(JSON.stringify(data));
     };
+    if (req.method === 'GET' && req.url === '/healthz') {
+      try {
+        await db.command({ ping: 1 });
+        await assertHealthy(db);
+        await assertAccountActive(db, accountId);
+        if (config.WORKER_ENABLED === 'true') {
+          if (workerStopped || !odoo || !(await odoo.health())?.server_version) throw new Error('Worker unavailable');
+        }
+        respond(200, { status: 'ok' });
+      } catch { respond(503, { status: 'unavailable' }); }
+      return;
+    }
     if (req.method === 'GET' && req.url === '/') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store',
         'Content-Security-Policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https://newsletter.sharanbalani.com; connect-src 'self'; form-action 'self'; base-uri 'none'" });
@@ -92,10 +107,8 @@ async function listen(config = process.env) {
     }
   });
   server.listen(Number(config.PORT || 8080), config.BIND || '127.0.0.1');
-  let interval;
   if (config.WORKER_ENABLED === 'true') {
     const owner = randomUUID();
-    let odoo;
     let running = false;
     const countries = (config.APPROVED_COUNTRIES || '').split(',').filter(Boolean);
     interval = setInterval(async () => {
@@ -112,6 +125,7 @@ async function listen(config = process.env) {
       } catch (error) {
         console.error('order worker stopped on error:', error.message);
         if (error instanceof AccountInactive || /Migration|index/i.test(error.message)) {
+          workerStopped = true;
           clearInterval(interval);
           interval = null;
         }

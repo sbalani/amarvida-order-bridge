@@ -152,12 +152,15 @@ class SaleOrder(models.Model):
         def partner_info(partner):
             return {"id": partner.id, "parent": partner.parent_id.id, "name": partner.name,
                     "email": partner.email or "", "phone": partner.phone or "", "vat": partner.vat or "",
-                    "street": partner.street or "", "zip": partner.zip or "", "city": partner.city or "",
-                    "country": partner.country_id.id}
+                    "street": partner.street or "", "street2": partner.street2 or "",
+                    "zip": partner.zip or "", "city": partner.city or "",
+                    "state": partner.state_id.id, "country": partner.country_id.id}
         contacts = self.env["res.partner"].sudo().search([
             ("parent_id", "=", order.partner_id.id), ("type", "=", "contact")])
         return {"company": order.company_id.id, "pricelist": order.pricelist_id.id,
-                "currency": order.currency_id.id, "buyer": partner_info(order.partner_id),
+                "currency": order.currency_id.id,
+                "require_payment": order.require_payment, "require_signature": order.require_signature,
+                "buyer": partner_info(order.partner_id),
                 "invoice": partner_info(order.partner_invoice_id),
                 "delivery": partner_info(order.partner_shipping_id),
                 "contacts": [partner_info(p) for p in contacts.sorted("id")],

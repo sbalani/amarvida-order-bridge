@@ -159,6 +159,26 @@ class TestQuotationBridge(TransactionCase):
         with self.assertRaises(UserError):
             self.bridge().bridge_reconcile_quotation(address_request["order_uuid"], address_quote["request_hash"])
 
+    def test_address_and_portal_flag_edits_refuse_reconcile_and_pdf(self):
+        state = self.env["res.country.state"].create({"name": "Synthetic Province", "code": "ZZ",
+            "country_id": self.env["res.country"].search([("code", "=", "ES")], limit=1).id})
+        for field, update in (
+            ("street2", lambda order: order.partner_shipping_id.write({"street2": "Piso 2"})),
+            ("state_id", lambda order: order.partner_invoice_id.write({"state_id": state.id})),
+            ("require_payment", lambda order: order.write({"require_payment": True})),
+            ("require_signature", lambda order: order.write({"require_signature": True})),
+        ):
+            with self.subTest(field=field):
+                request = self.payload()
+                response = self.bridge().bridge_import_quotation(request)
+                order = self.env["sale.order"].browse(response["order_id"])
+                update(order)
+                self.assertEqual(round(order.amount_untaxed * 100), 5487)
+                with self.assertRaises(UserError):
+                    self.bridge().bridge_reconcile_quotation(request["order_uuid"], response["request_hash"])
+                with self.assertRaises(UserError):
+                    self.bridge().bridge_render_proforma(request["order_uuid"], response["request_hash"])
+
     def test_existing_contact_is_not_overwritten(self):
         partner = self.env["res.partner"].create({"name": "Original", "email": "synthetic@example.invalid"})
         result = self.bridge().bridge_import_quotation(self.payload(contactName="Untrusted Name"))
