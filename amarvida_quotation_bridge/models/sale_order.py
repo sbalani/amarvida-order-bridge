@@ -18,6 +18,8 @@ CONSTRAINT = "sale_order_amarvida_external_order_company_uuid_uniq"
 EMAIL = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 NOTE = "Presupuesto pendiente de revisión comercial. Disponibilidad y envío pendientes de confirmar."
 PAID_CENTS_PER_BOX = 3 * 1829
+PROTECTED = frozenset({"amarvida_external_uuid", "amarvida_request_hash", "amarvida_request_snapshot",
+                       "amarvida_commercial_snapshot", "amarvida_customer_notes"})
 REQUIRED_FIELDS = {"order_uuid", "company", "contactName", "email", "address", "postalCode", "city", "country", "boxes"}
 OPTIONAL_FIELDS = {"phone", "notes"}
 
@@ -27,6 +29,8 @@ class SaleOrder(models.Model):
 
     amarvida_external_uuid = fields.Char(copy=False, index=True, readonly=True)
     amarvida_request_hash = fields.Char(copy=False, readonly=True)
+    amarvida_request_snapshot = fields.Text(copy=False, readonly=True)
+    amarvida_commercial_snapshot = fields.Text(copy=False, readonly=True)
     amarvida_customer_notes = fields.Text(copy=False, readonly=True)
 
     _sql_constraints = [
@@ -36,6 +40,17 @@ class SaleOrder(models.Model):
             "A website request can have only one quotation per company.",
         ),
     ]
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        if any(PROTECTED.intersection(vals) for vals in vals_list) and not (self.env.su and self.env.user.has_group(GROUP)):
+            raise AccessError("Website bridge fields are not writable through generic Sales RPC")
+        return super().create(vals_list)
+
+    def write(self, vals):
+        if PROTECTED.intersection(vals):
+            raise AccessError("Website bridge identity and snapshots are immutable")
+        return super().write(vals)
 
     @api.model
     def _bridge_authorize(self):
@@ -96,10 +111,10 @@ class SaleOrder(models.Model):
             raw = payload.get(field, "")
             if not isinstance(raw, str):
                 raise ValidationError("Invalid %s" % field)
-            normalized = raw.strip()
+            normalized = (raw.replace("\r\n", "\n") if field == "notes" else raw).strip()
             if not normalized and field in REQUIRED_FIELDS:
                 raise ValidationError("Missing %s" % field)
-            if len(normalized) > limit or any(ord(char) < 32 for char in normalized):
+            if len(normalized) > limit or any(ord(char) < 32 and not (field == "notes" and char == "\n") for char in normalized):
                 raise ValidationError("Invalid %s" % field)
             if field == "email":
                 normalized = normalized.lower()
@@ -127,8 +142,52 @@ class SaleOrder(models.Model):
         if order:
             if order.amarvida_request_hash != digest:
                 raise ValidationError("Order UUID already used with different request values")
+            self._bridge_validate_snapshot(order)
             return order
         return order
+
+    @api.model
+    def _bridge_commercial(self, order):
+        order = order.sudo()
+        def partner_info(partner):
+            return {"id": partner.id, "parent": partner.parent_id.id, "name": partner.name,
+                    "email": partner.email or "", "phone": partner.phone or "", "vat": partner.vat or "",
+                    "street": partner.street or "", "zip": partner.zip or "", "city": partner.city or "",
+                    "country": partner.country_id.id}
+        contacts = self.env["res.partner"].sudo().search([
+            ("parent_id", "=", order.partner_id.id), ("type", "=", "contact")])
+        return {"company": order.company_id.id, "pricelist": order.pricelist_id.id,
+                "currency": order.currency_id.id, "buyer": partner_info(order.partner_id),
+                "invoice": partner_info(order.partner_invoice_id),
+                "delivery": partner_info(order.partner_shipping_id),
+                "contacts": [partner_info(p) for p in contacts.sorted("id")],
+                "notes": order.amarvida_customer_notes or "", "note": order.note or "",
+                "fiscal_position": order.fiscal_position_id.id,
+                "untaxed": str(order.amount_untaxed), "tax": str(order.amount_tax), "total": str(order.amount_total),
+                "lines": sorted([{"product": line.product_id.id, "sku": line.product_id.default_code,
+                                  "product_active": line.product_id.active, "uom": line.product_uom.id,
+                                  "product_uom": line.product_id.uom_id.id,
+                                  "product_company": line.product_id.company_id.id,
+                                  "qty": str(line.product_uom_qty), "unit_price": str(line.price_unit),
+                                  "discount": str(line.discount), "subtotal": str(line.price_subtotal),
+                                  "taxes": sorted(line.tax_id.ids)} for line in order.order_line],
+                                key=lambda line: (line["product"], line["unit_price"], line["qty"]))}
+
+    @api.model
+    def _bridge_validate_snapshot(self, order):
+        if not order.amarvida_request_snapshot or not order.amarvida_commercial_snapshot:
+            raise UserError("Website quotation snapshot missing: manual review required")
+        if hashlib.sha256(order.amarvida_request_snapshot.encode()).hexdigest() != order.amarvida_request_hash:
+            raise UserError("Website request snapshot changed: manual review required")
+        try:
+            original = json.loads(order.amarvida_request_snapshot)
+            commercial = json.loads(order.amarvida_commercial_snapshot)
+        except (ValueError, TypeError) as exc:
+            raise UserError("Website quotation snapshot invalid: manual review required") from exc
+        if (original.get("order_uuid") != order.amarvida_external_uuid
+                or commercial != self._bridge_commercial(order)
+                or order.state != "draft"):
+            raise UserError("Website quotation modified: manual review required")
 
     @api.model
     def _bridge_partner(self, values, country):
@@ -189,6 +248,7 @@ class SaleOrder(models.Model):
                     "client_order_ref": values["order_uuid"],
                     "amarvida_external_uuid": values["order_uuid"],
                     "amarvida_request_hash": digest,
+                    "amarvida_request_snapshot": json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
                     "amarvida_customer_notes": values["notes"],
                     "note": NOTE,
                     "order_line": [
@@ -210,6 +270,11 @@ class SaleOrder(models.Model):
                                       (product.id, Decimal(values["boxes"] * 3), Decimal("0")),
                                   ])):
                     raise UserError("Quotation did not pass offer validation")
+                snapshot = json.dumps(self._bridge_commercial(order), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                # Only this private, authorized import writes the generated snapshot.
+                # Generic ORM/RPC write() never accepts these protected fields.
+                self.env.cr.execute("UPDATE sale_order SET amarvida_commercial_snapshot = %s WHERE id = %s", (snapshot, order.id))
+                order.invalidate_recordset(["amarvida_commercial_snapshot"])
         except Exception as exc:
             if getattr(exc, "pgcode", None) != errorcodes.UNIQUE_VIOLATION or getattr(getattr(exc, "diag", None), "constraint_name", None) != CONSTRAINT:
                 raise

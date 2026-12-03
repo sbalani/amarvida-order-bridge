@@ -1,9 +1,9 @@
 const http = require('node:http');
 const { readFile } = require('node:fs/promises');
-const { createHmac, randomUUID, timingSafeEqual } = require('node:crypto');
+const { randomUUID, timingSafeEqual } = require('node:crypto');
 const path = require('node:path');
 const { MongoClient, ObjectId } = require('mongodb');
-const { parseOrder, submit, workOne, SENDER_HOST } = require('./lib');
+const { parseOrder, submit, workOne, assertAccountActive, AccountInactive, SENDER_HOST } = require('./lib');
 const { migrate, assertHealthy } = require('./migration');
 const { createOdoo } = require('./odoo');
 
@@ -31,7 +31,8 @@ async function listen(config = process.env) {
   const client = new MongoClient(config.MONGODB_URI);
   await client.connect();
   const db = client.db(config.MONGODB_DB || 'mailcheap');
-  try { await migrate(db); await assertHealthy(db); } catch (error) { await client.close(); throw error; }
+  try { await assertAccountActive(db, accountId); await migrate(db); await assertHealthy(db); }
+  catch (error) { await client.close(); throw error; }
   const page = await readFile(path.join(__dirname, 'index.html'));
   const proxy = (config.TRUSTED_PROXY_IPS || '').split(',').filter(Boolean);
   const server = http.createServer(async (req, res) => {
@@ -69,23 +70,22 @@ async function listen(config = process.env) {
     if (req.headers.origin !== SENDER_HOST || !/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] || '')) {
       respond(403, { error: 'Origen no permitido' }); return;
     }
-    let raw = '';
+    const chunks = [];
     let size = 0;
     try {
       for await (const chunk of req) {
         size += chunk.length;
         if (size > 12 * 1024) { respond(413, { error: 'Solicitud demasiado grande' }); return; }
-        raw += chunk.toString('utf8');
+        chunks.push(chunk);
       }
-      const body = JSON.parse(raw);
+      const body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
       parseOrder(body);
       await assertHealthy(db);
       const ip = clientIp(req, proxy);
-      const hashedIp = createHmac('sha256', config.RATE_HASH_KEY).update(ip).digest('hex');
-      const result = await submit({ client, db, accountId, ip: hashedIp, body });
+      const result = await submit({ db, accountId, ip, rateSecret: config.RATE_HASH_KEY, body });
       respond(result.code, result.reference ? { reference: result.reference } : { error: result.code === 409 ? 'Referencia reutilizada con datos distintos' : 'Límite alcanzado' });
     } catch (error) {
-      respond(error.status || (error.message === 'Solicitud inválida' || error.message.startsWith('invalid') || error instanceof SyntaxError ? 400 : 503),
+      respond(error.status || (error.message === 'Solicitud inválida' || error.message.startsWith('invalid') || error instanceof SyntaxError || error instanceof TypeError ? 400 : 503),
         { error: error.status === 429 ? 'Límite alcanzado' : 'No se pudo procesar la solicitud' });
     }
   });
@@ -101,12 +101,19 @@ async function listen(config = process.env) {
       running = true;
       try {
         await assertHealthy(db);
+        await assertAccountActive(db, accountId);
         odoo ||= await createOdoo({ url: config.ODOO_URL, db: config.ODOO_DB,
           login: config.ODOO_LOGIN, password: config.ODOO_PASSWORD });
         await workOne({ db, accountId, owner, odoo, approvedCountries: countries,
           prepareMail: config.MAIL_PREPARE_ENABLED === 'true', sender: config.VERIFIED_SENDER || '',
           replyTo: config.REPLY_TO || '' });
-      } catch (error) { console.error('order worker stopped on error:', error.message); }
+      } catch (error) {
+        console.error('order worker stopped on error:', error.message);
+        if (error instanceof AccountInactive || /Migration|index/i.test(error.message)) {
+          clearInterval(interval);
+          interval = null;
+        }
+      }
       finally { running = false; }
     }, 5000);
   }

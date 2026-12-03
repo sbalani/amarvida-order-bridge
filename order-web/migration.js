@@ -1,16 +1,38 @@
 const { createHash, randomUUID } = require('node:crypto');
 
 const VERSION = '001-order-bridge-indexes';
-const CHECKSUM = createHash('sha256').update('orderrequests accountId+idempotencyKey unique; accountId+reference unique; orderrequestlimits accountId+key unique; TTL expiresAt; bridge lease index; no deletion').digest('hex');
+const CHECKSUM = createHash('sha256').update('standalone additive index compatibility: existing idempotency unique; unique reference; atomic limit unique and TTL; bridge lease index; view guard; no deletion').digest('hex');
+
+const SPEC = [
+  ['orderrequests', { accountId: 1, idempotencyKey: 1 }, { unique: true }],
+  ['orderrequests', { accountId: 1, reference: 1 }, { unique: true }],
+  ['orderrequests', { accountId: 1, 'bridge.state': 1, 'bridge.nextAttemptAt': 1, 'bridge.leaseUntil': 1 }, {}],
+  ['orderrequestlimits', { accountId: 1, key: 1 }, { unique: true }],
+  ['orderrequestlimits', { expiresAt: 1 }, { expireAfterSeconds: 0 }],
+];
+
+async function ensureIndex(db, collection, key, options, create = false) {
+  const indexes = await db.collection(collection).indexes().catch(error => {
+    if (error.codeName === 'NamespaceNotFound') return [];
+    throw error;
+  });
+  const found = indexes.find(index => JSON.stringify(index.key) === JSON.stringify(key));
+  if (found) {
+    if (Boolean(found.unique) !== Boolean(options.unique) ||
+        (Object.hasOwn(options, 'expireAfterSeconds') && found.expireAfterSeconds !== options.expireAfterSeconds) ||
+        (!Object.hasOwn(options, 'expireAfterSeconds') && found.expireAfterSeconds !== undefined)) {
+      throw new Error(`Incompatible existing index on ${collection}; startup refused`);
+    }
+    return;
+  }
+  if (!create) throw new Error(`Missing index on ${collection}; startup refused`);
+  await db.collection(collection).createIndex(key, options);
+}
 
 async function assertHealthy(db) {
   const record = await db.collection('orderbridgemigrations').findOne({ _id: VERSION });
   if (!record || record.checksum !== CHECKSUM) throw new Error('Migration ledger missing or mismatched; startup refused');
-  for (const [collection, indexes] of [['orderrequests', ['accountId_idempotencyKey', 'accountId_reference', 'accountId_bridge_state']],
-    ['orderrequestlimits', ['accountId_key', 'expiresAt_ttl']]]) {
-    const installed = await db.collection(collection).indexes();
-    for (const name of indexes) if (!installed.some(index => index.name === name)) throw new Error(`Missing index ${collection}.${name}`);
-  }
+  for (const [collection, key, options] of SPEC) await ensureIndex(db, collection, key, options);
 }
 
 async function migrate(db) {
@@ -39,14 +61,7 @@ async function migrate(db) {
     const ledger = db.collection('orderbridgemigrations');
     const existing = await ledger.findOne({ _id: VERSION });
     if (existing && existing.checksum !== CHECKSUM) throw new Error('Immutable migration checksum changed');
-    const orders = db.collection('orderrequests');
-    await orders.createIndex({ accountId: 1, idempotencyKey: 1 }, { name: 'accountId_idempotencyKey', unique: true });
-    await orders.createIndex({ accountId: 1, reference: 1 }, { name: 'accountId_reference', unique: true });
-    await orders.createIndex({ accountId: 1, 'bridge.state': 1, 'bridge.nextAttemptAt': 1, 'bridge.leaseUntil': 1 },
-      { name: 'accountId_bridge_state' });
-    const limits = db.collection('orderrequestlimits');
-    await limits.createIndex({ accountId: 1, key: 1 }, { name: 'accountId_key', unique: true });
-    await limits.createIndex({ expiresAt: 1 }, { name: 'expiresAt_ttl', expireAfterSeconds: 0 });
+    for (const [collection, key, options] of SPEC) await ensureIndex(db, collection, key, options, true);
     if (lost || !await lock.findOne({ _id: 'schema', token })) throw new Error('Migration lock lost; startup refused');
     await ledger.updateOne({ _id: VERSION }, { $setOnInsert: { checksum: CHECKSUM, appliedAt: new Date() } }, { upsert: true });
     await assertHealthy(db);

@@ -17,12 +17,18 @@ async function main() {
   const accountId = new ObjectId();
   let app;
   try {
+    await db.collection('accounts').insertOne({ _id: accountId, status: 'active', deletion: {} });
+    await db.createCollection('amarvida_order_account_state', { viewOn: 'accounts', pipeline: [
+      { $match: { _id: accountId } },
+      { $project: { _id: 1, status: 1, 'deletion.requestedAt': 1 } },
+    ] });
     await migrate(db); await assertHealthy(db);
     const body = { company: 'Empresa sintética', contactName: 'Contacto sintético',
       email: 'worker@example.invalid', phone: '', address: 'Calle Ficticia 4', postalCode: '28001',
       city: 'Madrid', country: 'España', notes: '', boxes: 7, website: '', termsAccepted: true,
       idempotencyKey: randomUUID() };
-    const { reference, code } = await submit({ client, db, accountId, ip: 'synthetic-only-ip-hash', body });
+    const { reference, code } = await submit({ db, accountId, ip: 'synthetic-only-ip-hash',
+      rateSecret: 'synthetic-only-rate-key-with-32-characters', body });
     assert.equal(code, 201);
     const odoo = await createOdoo({ url: 'http://127.0.0.1:8069', db: 'amarvida_bridge_synthetic',
       login: 'synthetic-bridge-http', password: 'synthetic-only-http-test' });
@@ -36,6 +42,17 @@ async function main() {
     assert.equal(order.bridge.pdf instanceof Binary, true);
     assert.equal(order.bridge.pdf.buffer.subarray(0, 4).toString(), '%PDF');
     assert.equal((await odoo.reconcile(reference, order.bridge.quote.requestHash)).order_id, order.bridge.quote.id);
+    const { _id, bridge, ...legacyFields } = order;
+    const legacyReference = randomUUID();
+    await db.collection('orderrequests').insertOne({ ...legacyFields, reference: legacyReference,
+      idempotencyKey: randomUUID(), email: 'legacy@example.invalid', country: 'España',
+      createdAt: new Date(Date.now() + 1000) });
+    assert.equal(await workOne({ db, accountId, owner: 'synthetic-worker', odoo, approvedCountries: ['ES'] }), true);
+    const legacy = await db.collection('orderrequests').findOne({ accountId, reference: legacyReference });
+    assert.equal(legacy.status, 'pending');
+    assert.equal(legacy.bridge.state, 'ready');
+    assert.equal(legacy.bridge.mailOutbox, undefined);
+    assert.equal(legacy.bridge.pdf.buffer.subarray(0, 4).toString(), '%PDF');
     app = await listen({ PUBLIC_ORIGIN: 'https://pedido.amarvidamango.com', ACCOUNT_ID: accountId.toHexString(),
       MONGODB_URI: uri, MONGODB_DB: name, RATE_HASH_KEY: 'synthetic-only-rate-key-with-32-characters',
       OPERATOR_TOKEN: 'synthetic-only-operator-token-32-characters', PORT: '0' });

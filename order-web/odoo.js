@@ -7,7 +7,7 @@ async function createOdoo(config) {
   async function rpc(service, method, args) {
     let response;
     try {
-      response = await fetch(new URL('/jsonrpc', url), { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      response = await fetch(new URL('/jsonrpc', url), { method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: ++seq, method: 'call', params: { service, method, args } }),
         signal: AbortSignal.timeout(15000) });
     } catch (error) {

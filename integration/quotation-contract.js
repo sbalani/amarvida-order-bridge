@@ -19,8 +19,9 @@ function canonicalRequest(order) {
   for (const [field, limit] of Object.entries(limits)) {
     const raw = Object.hasOwn(order, field) ? order[field] : '';
     if (typeof raw !== 'string') throw new Error(`invalid ${field}`);
-    let value = raw.trim();
-    if ((required.includes(field) && !value) || Array.from(value).length > limit || /[\x00-\x1f]/.test(value)) {
+    let value = (field === 'notes' ? raw.replace(/\r\n/g, '\n') : raw).trim();
+    const controls = field === 'notes' ? /[\x00-\x09\x0b-\x1f]/ : /[\x00-\x1f]/;
+    if ((required.includes(field) && !value) || Array.from(value).length > limit || controls.test(value)) {
       throw new Error(`invalid ${field}`);
     }
     if (field === 'email') value = value.toLowerCase();

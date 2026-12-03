@@ -30,6 +30,19 @@ jobs:
           docker exec amarvida-mongo-ci mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
           npm ci --prefix order-web --ignore-scripts --no-audit --no-fund
           MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' npm test --prefix order-web
+          docker stop amarvida-mongo-ci
+          docker rm amarvida-mongo-ci
+          docker run -d --name amarvida-mongo-standalone-ci --network host \
+            -e MONGO_INITDB_ROOT_USERNAME=synthetic_root -e MONGO_INITDB_ROOT_PASSWORD=synthetic_only_test_password \
+            mongo:8 --bind_ip_all
+          trap 'docker stop amarvida-mongo-standalone-ci && docker rm amarvida-mongo-standalone-ci' EXIT
+          for n in {1..30}; do
+            if docker exec amarvida-mongo-standalone-ci mongosh --quiet -u synthetic_root -p synthetic_only_test_password \
+                --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          MONGODB_TEST_AUTH=1 MONGODB_URI='mongodb://synthetic_root:synthetic_only_test_password@127.0.0.1:27017/?authSource=admin' \
+            npm test --prefix order-web
       - name: Build non-root order service image
         run: |
           docker build -f order-web/Dockerfile -t amarvida-order-web:synthetic .
@@ -77,14 +90,13 @@ jobs:
             sleep 2
           done
           timeout -k 5s 90s docker exec amarvida-odoo-ci python3 /mnt/extra-addons/tests/odoo_http_smoke.py
-          docker run -d --name amarvida-mongo-worker-ci --network host mongo:8 --replSet rs0 --bind_ip_all
+          docker run -d --name amarvida-mongo-worker-ci --network host mongo:8 --bind_ip_all
           trap 'docker stop amarvida-odoo-ci amarvida-mongo-worker-ci && docker rm amarvida-odoo-ci amarvida-mongo-worker-ci' EXIT
           for n in {1..30}; do
             if docker exec amarvida-mongo-worker-ci mongosh --quiet --eval 'db.adminCommand({ping:1}).ok' >/dev/null 2>&1; then break; fi
             sleep 2
           done
-          docker exec amarvida-mongo-worker-ci mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
-          MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' timeout -k 5s 90s node order-web/test/worker-smoke.js
+          MONGODB_URI='mongodb://127.0.0.1:27017/' timeout -k 5s 90s node order-web/test/worker-smoke.js
       - uses: actions/upload-artifact@v4
         if: always()
         with:

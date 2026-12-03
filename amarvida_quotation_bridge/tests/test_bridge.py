@@ -75,6 +75,14 @@ class TestQuotationBridge(TransactionCase):
             with self.assertRaises(ValidationError):
                 self.bridge().bridge_import_quotation(self.payload(boxes=boxes))
 
+    def test_notes_newline_normalization_and_other_controls_rejected(self):
+        request = self.payload(notes="Primera\r\nSegunda")
+        response = self.bridge().bridge_import_quotation(request)
+        self.assertEqual(self.env["sale.order"].browse(response["order_id"]).amarvida_customer_notes, "Primera\nSegunda")
+        self.assertEqual(self.bridge().bridge_import_quotation(dict(request, notes="Primera\nSegunda")), response)
+        with self.assertRaises(ValidationError):
+            self.bridge().bridge_import_quotation(self.payload(address="Calle\nOtra"))
+
     def test_configuration_rejects_inactive_unit_company_and_currency(self):
         self.product.active = False
         with self.assertRaises(UserError):
@@ -125,6 +133,30 @@ class TestQuotationBridge(TransactionCase):
                     "company_id": self.company.id, "pricelist_id": self.pricelist.id,
                     "amarvida_external_uuid": request["order_uuid"], "amarvida_request_hash": result["request_hash"]})
         self.assertEqual(self.env["sale.order"].search_count([("amarvida_external_uuid", "=", request["order_uuid"])]), 1)
+
+    def test_existing_quote_tamper_blocks_reconcile_and_pdf(self):
+        request = self.payload()
+        response = self.bridge().bridge_import_quotation(request)
+        order = self.env["sale.order"].browse(response["order_id"])
+        with self.assertRaises(AccessError):
+            order.write({"amarvida_request_hash": "0" * 64})
+        with self.assertRaises(AccessError):
+            order.write({"amarvida_commercial_snapshot": "{}"})
+        alternate = self.env["product.product"].create({"name": "Synthetic other product", "sale_ok": True})
+        free_line = order.order_line.filtered(lambda line: line.price_unit == 0)
+        free_line.write({"product_id": alternate.id, "price_unit": 0})
+        self.assertEqual(round(order.amount_untaxed * 100), 5487)
+        with self.assertRaises(UserError):
+            self.bridge().bridge_reconcile_quotation(request["order_uuid"], response["request_hash"])
+        with self.assertRaises(UserError):
+            self.bridge().bridge_render_proforma(request["order_uuid"], response["request_hash"])
+        address_request = self.payload()
+        address_quote = self.bridge().bridge_import_quotation(address_request)
+        address_order = self.env["sale.order"].browse(address_quote["order_id"])
+        address_order.partner_shipping_id.street = "Calle Manipulada 9"
+        self.assertEqual(round(address_order.amount_untaxed * 100), 5487)
+        with self.assertRaises(UserError):
+            self.bridge().bridge_reconcile_quotation(address_request["order_uuid"], address_quote["request_hash"])
 
     def test_existing_contact_is_not_overwritten(self):
         partner = self.env["res.partner"].create({"name": "Original", "email": "synthetic@example.invalid"})

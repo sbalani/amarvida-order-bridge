@@ -25,6 +25,10 @@ test('canonical normalization and server offer contract', () => {
   assert.throws(() => canonicalRequest({ ...order, country: 'Spain' }), /invalid/);
   assert.notEqual(canonicalRequest({ ...order, address: 'Otra calle' }).hash, hash);
   assert.throws(() => canonicalRequest({ ...order, company: undefined }), /invalid/);
+  assert.equal(canonicalRequest({ ...order, notes: 'Uno\r\nDos' }).hash,
+    canonicalRequest({ ...order, notes: 'Uno\nDos' }).hash);
+  assert.throws(() => canonicalRequest({ ...order, address: 'Calle\nsegunda' }), /invalid/);
+  assert.throws(() => canonicalRequest({ ...order, notes: 'Uno\rDos' }), /invalid/);
 });
 
 test('one to one hundred boxes use exact cent totals', async () => {

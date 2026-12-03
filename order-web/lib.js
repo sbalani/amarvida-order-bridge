@@ -1,4 +1,4 @@
-const { createHash, randomUUID } = require('node:crypto');
+const { createHash, createHmac, randomUUID } = require('node:crypto');
 const { ObjectId } = require('mongodb');
 const { canonicalRequest, reconcileOrImport, verifyProforma, retryDecision } = require('../integration/quotation-contract');
 
@@ -21,54 +21,69 @@ function parseOrder(body) {
   return { values, requestHash, idempotencyKey: body.idempotencyKey };
 }
 
-function rateKeys(values, ip, now) {
+function rateKeys(values, ip, now, rateSecret) {
+  if (!rateSecret || rateSecret.length < 32) throw new Error('Rate key not configured');
+  const hash = subject => createHmac('sha256', rateSecret).update(subject).digest('hex');
   const quarter = Math.floor(now.getTime() / 900000);
   const day = now.toISOString().slice(0, 10);
-  return [[`ip:${ip}:${quarter}`, 5, new Date((quarter + 1) * 900000)],
-    [`email:${values.email}:${day}`, 5, new Date(Date.parse(day + 'T00:00:00Z') + 86400000)],
+  return [[`ip:${hash(`ip:${ip}`)}:${quarter}`, 5, new Date((quarter + 1) * 900000)],
+    [`email:${hash(`email:${values.email}`)}:${day}`, 5, new Date(Date.parse(day + 'T00:00:00Z') + 86400000)],
     [`global:${day}`, 100, new Date(Date.parse(day + 'T00:00:00Z') + 86400000)]];
 }
 
-async function submit({ client, db, accountId, ip, body, now = new Date() }) {
+class AccountInactive extends Error {
+  constructor() { super('Account missing, paused or deleting'); this.status = 403; }
+}
+
+async function assertAccountActive(db, accountId) {
+  // Operator-owned view contains only this account's lifecycle fields.
+  const account = await db.collection('amarvida_order_account_state').findOne({ _id: accountId },
+    { projection: { _id: 1, status: 1, deletion: 1 } });
+  if (!account || !account._id.equals(accountId) || account.status !== 'active' || account.deletion?.requestedAt) {
+    throw new AccountInactive();
+  }
+}
+
+async function submit({ db, accountId, ip, rateSecret, body, now = new Date() }) {
   const { values, requestHash, idempotencyKey } = parseOrder(body);
-  const session = client.startSession();
+  await assertAccountActive(db, accountId);
+  const orders = db.collection('orderrequests');
+  const existing = await orders.findOne({ accountId, idempotencyKey });
+  if (existing) return existing.requestHash === requestHash ? { code: 200, reference: existing.reference } : { code: 409 };
   try {
-    return await session.withTransaction(async () => {
-      const orders = db.collection('orderrequests');
-      const existing = await orders.findOne({ accountId, idempotencyKey }, { session });
-      if (existing) {
-        if (existing.requestHash !== requestHash) return { code: 409 };
-        return { code: 200, reference: existing.reference };
-      }
-      for (const [key, limit, expiresAt] of rateKeys(values, ip, now)) {
-        const result = await db.collection('orderrequestlimits').findOneAndUpdate(
-          { accountId, key, count: { $lt: limit } },
-          { $inc: { count: 1 }, $setOnInsert: { accountId, key, expiresAt } },
-          { upsert: true, returnDocument: 'after', session });
-        if (!result) throw Object.assign(new Error('Límite alcanzado'), { status: 429 });
-      }
-      const reference = randomUUID();
-      await orders.insertOne({ accountId, reference, idempotencyKey, requestHash, offer: OFFER,
-        status: 'pending', ...values, units: values.boxes * 6, paidUnits: values.boxes * 3,
-        freeUnits: values.boxes * 3, grams: values.boxes * 18600, subtotalCents: values.boxes * 5487,
-        termsVersion: TERMS, termsAcceptedAt: now, createdAt: now, updatedAt: now,
-        bridge: { state: 'pending', attempts: 0, nextAttemptAt: now, version: 0 } }, { session });
-      return { code: 201, reference };
-    });
+    for (const [key, limit, expiresAt] of rateKeys(values, ip, now, rateSecret)) {
+      // Atomic per-key increments work on standalone Mongo. A later rejection
+      // may consume a budget slot; never credit it back across documents.
+      const result = await db.collection('orderrequestlimits').findOneAndUpdate(
+        { accountId, key, count: { $lt: limit } },
+        { $inc: { count: 1 }, $setOnInsert: { accountId, key, expiresAt } },
+        { upsert: true, returnDocument: 'after' });
+      if (!result) return { code: 429 };
+    }
+    await assertAccountActive(db, accountId);
+    const reference = randomUUID();
+    await orders.insertOne({ accountId, reference, idempotencyKey, requestHash, offer: OFFER,
+      status: 'pending', ...values, units: values.boxes * 6, paidUnits: values.boxes * 3,
+      freeUnits: values.boxes * 3, grams: values.boxes * 18600, subtotalCents: values.boxes * 5487,
+      termsVersion: TERMS, termsAcceptedAt: now, createdAt: now, updatedAt: now,
+      bridge: { state: 'pending', attempts: 0, nextAttemptAt: now, version: 0 } });
+    return { code: 201, reference };
   } catch (error) {
     if (error.code === 11000) {
-      const existing = await db.collection('orderrequests').findOne({ accountId, idempotencyKey });
-      if (existing) return existing.requestHash === requestHash ? { code: 200, reference: existing.reference } : { code: 409 };
+      const committed = await orders.findOne({ accountId, idempotencyKey });
+      if (committed) return committed.requestHash === requestHash ? { code: 200, reference: committed.reference } : { code: 409 };
       return { code: 429 };
     }
     throw error;
-  } finally { await session.endSession(); }
+  }
 }
 
 async function claim(db, accountId, owner, now = new Date()) {
-  return db.collection('orderrequests').findOneAndUpdate({ accountId,
+  await assertAccountActive(db, accountId);
+  return db.collection('orderrequests').findOneAndUpdate({ accountId, offer: OFFER, status: 'pending',
     $or: [{ 'bridge.state': { $in: ['pending', 'retry'] }, 'bridge.nextAttemptAt': { $lte: now } },
-      { 'bridge.state': 'processing', 'bridge.leaseUntil': { $lte: now } }] },
+      { 'bridge.state': 'processing', 'bridge.leaseUntil': { $lte: now } },
+      { bridge: { $exists: false } }] },
   { $set: { 'bridge.state': 'processing', 'bridge.owner': owner,
     'bridge.leaseUntil': new Date(now.getTime() + 120000), updatedAt: now },
     $inc: { 'bridge.version': 1, 'bridge.attempts': 1 } },
@@ -76,10 +91,12 @@ async function claim(db, accountId, owner, now = new Date()) {
 }
 
 async function workOne({ db, accountId, owner, odoo, approvedCountries = [], prepareMail = false, sender = '', replyTo = '', now = new Date() }) {
+  await assertAccountActive(db, accountId);
   const order = await claim(db, accountId, owner, now);
   if (!order) return false;
   const match = { _id: order._id, accountId, 'bridge.owner': owner, 'bridge.version': order.bridge.version, 'bridge.state': 'processing' };
   const save = async bridge => {
+    await assertAccountActive(db, accountId);
     const result = await db.collection('orderrequests').updateOne(match, { $set: { bridge, updatedAt: new Date() } });
     if (result.matchedCount !== 1) throw new Error('Lease perdida; detener trabajador');
   };
@@ -105,6 +122,7 @@ async function workOne({ db, accountId, owner, odoo, approvedCountries = [], pre
     await save(bridge);
     return true;
   } catch (error) {
+    if (error instanceof AccountInactive) throw error;
     const decision = retryDecision(order.bridge.attempts, error, now.getTime());
     const { owner: oldOwner, leaseUntil, ...previous } = order.bridge;
     await save({ ...previous, state: decision.state, nextAttemptAt: decision.nextAttemptAt,
@@ -113,4 +131,4 @@ async function workOne({ db, accountId, owner, odoo, approvedCountries = [], pre
   }
 }
 
-module.exports = { parseOrder, submit, claim, workOne, rateKeys, SENDER_HOST, ObjectId };
+module.exports = { parseOrder, submit, claim, workOne, rateKeys, assertAccountActive, AccountInactive, SENDER_HOST, ObjectId };
