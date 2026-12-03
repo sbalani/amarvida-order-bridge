@@ -213,6 +213,26 @@ class TestQuotationBridge(TransactionCase):
         if "stock.move" in self.env.registry.models:
             self.assertFalse(self.env["stock.move"].with_user(self.bridge_user).check_access_rights("read", raise_exception=False))
 
+    def test_service_only_group_without_internal_or_portal_can_import(self):
+        group = self.env.ref("amarvida_quotation_bridge.group_quotation_bridge")
+        restricted = self.env["res.users"].with_context(no_reset_password=True).create({
+            "name": "Synthetic bridge only", "login": "bridge-only-%s" % uuid.uuid4(),
+            "company_id": self.company.id, "company_ids": [(6, 0, [self.company.id])],
+            "groups_id": [(6, 0, [group.id])],
+        })
+        self.assertTrue(restricted.has_group("amarvida_quotation_bridge.group_quotation_bridge"))
+        self.assertFalse(restricted.has_group("base.group_user"))
+        self.assertFalse(restricted.has_group("base.group_portal"))
+        scoped = self.env["sale.order"].with_user(restricted).with_company(self.company)
+        self.assertFalse(scoped.check_access_rights("create", raise_exception=False))
+        self.assertFalse(scoped.check_access_rights("write", raise_exception=False))
+        request = self.payload()
+        response = scoped.bridge_import_quotation(request)
+        self.assertEqual(scoped.bridge_reconcile_quotation(request["order_uuid"], response["request_hash"]), response)
+        unrelated = self.env["res.partner"].create({"name": "Synthetic unrelated partner"})
+        with self.assertRaises(AccessError):
+            unrelated.with_user(restricted).read(["name"])
+
     def test_company_boundary(self):
         other = self.env["res.company"].create({"name": "Synthetic unrelated company"})
         with self.assertRaises(AccessError):

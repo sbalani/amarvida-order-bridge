@@ -16,7 +16,7 @@ group = env.ref('amarvida_quotation_bridge.group_quotation_bridge')
 user = env['res.users'].create({'name': 'Synthetic bridge HTTP', 'login': 'synthetic-bridge-http',
     'password': 'synthetic-only-http-test', 'company_id': company.id,
     'company_ids': [(6, 0, [company.id])],
-    'groups_id': [(6, 0, [env.ref('base.group_portal').id, group.id])]})
-assert user.has_group('base.group_portal') and not user.has_group('base.group_user')
+    'groups_id': [(6, 0, [group.id])]})
+assert not user.has_group('base.group_portal') and not user.has_group('base.group_user')
 assert not env['sale.order'].with_user(user).check_access_rights('create', raise_exception=False)
 env.cr.commit()  # A separate HTTP worker must see the fixture and its report assets.
