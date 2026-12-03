@@ -1,0 +1,10 @@
+<odoo>
+    <template id="bridge_proforma_notice" inherit_id="sale.report_saleorder_document">
+        <xpath expr="//div[@id='informations']" position="before">
+            <div t-if="doc.amarvida_external_uuid" class="alert alert-warning">
+                Website quotation pending manual review. Availability and shipping pending confirmation.
+                This proforma is not a posted invoice or confirmed order.
+            </div>
+        </xpath>
+    </template>
+</odoo>

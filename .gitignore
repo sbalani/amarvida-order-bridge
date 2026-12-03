@@ -1,0 +1,7 @@
+agent-events.jsonl
+AGENT_RESULT.md
+.env*
+*.pem
+*.key
+__pycache__/
+opencode-events.jsonl
