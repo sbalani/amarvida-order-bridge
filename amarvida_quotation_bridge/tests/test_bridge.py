@@ -30,7 +30,7 @@ class TestQuotationBridge(TransactionCase):
         cls.bridge_user = cls.env["res.users"].with_context(no_reset_password=True).create({
             "name": "Synthetic bridge", "login": "bridge-test-%s" % uuid.uuid4(),
             "company_id": cls.company.id, "company_ids": [(6, 0, [cls.company.id])],
-            "groups_id": [(6, 0, [cls.env.ref("base.group_user").id, group.id])],
+            "groups_id": [(6, 0, [cls.env.ref("base.group_portal").id, group.id])],
         })
 
     def payload(self, **changes):
@@ -44,6 +44,8 @@ class TestQuotationBridge(TransactionCase):
         return self.env["sale.order"].with_user(self.bridge_user).with_company(self.company)
 
     def test_offer_draft_address_tax_and_idempotency(self):
+        self.assertTrue(self.bridge_user.has_group("base.group_portal"))
+        self.assertFalse(self.bridge_user.has_group("base.group_user"))
         self.assertFalse(self.bridge().check_access_rights("create", raise_exception=False))
         request = self.payload(boxes=2)
         first = self.bridge().bridge_import_quotation(request)
@@ -192,6 +194,21 @@ class TestQuotationBridge(TransactionCase):
         })
         with self.assertRaises(AccessError):
             self.env["sale.order"].with_user(outsider).bridge_import_quotation(self.payload())
+
+    def test_portal_bridge_denied_generic_unrelated_models(self):
+        sale = self.env["sale.order"].with_user(self.bridge_user)
+        self.assertFalse(sale.check_access_rights("create", raise_exception=False))
+        self.assertFalse(sale.check_access_rights("write", raise_exception=False))
+        unrelated_partner = self.env["res.partner"].create({"name": "Synthetic unrelated customer"})
+        unrelated_order = self.env["sale.order"].create({"partner_id": unrelated_partner.id})
+        other_company = self.env["res.company"].create({"name": "Synthetic unrelated company"})
+        for record in (unrelated_partner, unrelated_order, other_company):
+            with self.subTest(model=record._name):
+                with self.assertRaises(AccessError):
+                    record.with_user(self.bridge_user).read(["name"])
+        self.assertFalse(self.env["account.move"].with_user(self.bridge_user).check_access_rights("read", raise_exception=False))
+        if "stock.move" in self.env.registry.models:
+            self.assertFalse(self.env["stock.move"].with_user(self.bridge_user).check_access_rights("read", raise_exception=False))
 
     def test_company_boundary(self):
         other = self.env["res.company"].create({"name": "Synthetic unrelated company"})
