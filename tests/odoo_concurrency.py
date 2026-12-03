@@ -27,14 +27,18 @@ def import_once(_):
 
 with ThreadPoolExecutor(max_workers=2) as pool:
     first, second = list(pool.map(import_once, range(2)))
-assert first == second, (first, second)
-orders = env['sale.order'].sudo().search([('company_id', '=', company.id),
-    ('amarvida_external_uuid', '=', payload['order_uuid'])])
-assert len(orders) == 1 and orders.state == 'draft'
-assert orders.amount_untaxed == 384.09 and not orders.invoice_ids
-assert len(env['res.partner'].sudo().search([('company_id', '=', company.id),
-    ('email', '=', payload['email']), ('parent_id', '=', False)])) == 1
-assert env['sale.order'].with_user(user).bridge_reconcile_quotation(payload['order_uuid'], first['request_hash']) == first
-if 'stock.move' in env.registry.models:
-    assert not env['stock.move'].sudo().search([('sale_line_id', 'in', orders.order_line.ids)])
-print('Concurrent import and post-commit reconciliation verified:', first['order_name'])
+assert first.get('reconcile_required') != second.get('reconcile_required'), (first, second)
+winner, loser = (second, first) if first.get('reconcile_required') else (first, second)
+assert loser['request_hash'] == winner['request_hash']
+with env.registry.cursor() as cr:
+    scoped = api.Environment(cr, user.id, {'allowed_company_ids': [company.id]})
+    assert scoped['sale.order'].bridge_reconcile_quotation(payload['order_uuid'], winner['request_hash']) == winner
+    orders = scoped['sale.order'].sudo().search([('company_id', '=', company.id),
+        ('amarvida_external_uuid', '=', payload['order_uuid'])])
+    assert len(orders) == 1 and orders.state == 'draft'
+    assert orders.amount_untaxed == 384.09 and not orders.invoice_ids
+    assert len(scoped['res.partner'].sudo().search([('company_id', '=', company.id),
+        ('email', '=', payload['email']), ('parent_id', '=', False)])) == 1
+    if 'stock.move' in scoped.registry.models:
+        assert not scoped['stock.move'].sudo().search([('sale_line_id', 'in', orders.order_line.ids)])
+print('Concurrent import and fresh-transaction reconciliation verified:', winner['order_name'])

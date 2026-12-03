@@ -57,6 +57,19 @@ test('lost reply after commit reconciles by UUID and hash', async () => {
   assert.equal(calls, 2);
 });
 
+test('repeatable-read losing insert reconciles in a fresh RPC', async () => {
+  const { hash } = canonicalRequest(order);
+  let lookups = 0;
+  let imports = 0;
+  const result = await reconcileOrImport({
+    reconcile: async () => ++lookups === 1 ? false : quote(hash),
+    importQuotation: async () => { imports++; return { reconcile_required: true, order_uuid: order.order_uuid, request_hash: hash }; },
+  }, order);
+  assert.equal(result.order_id, 24);
+  assert.equal(imports, 1);
+  assert.equal(lookups, 2);
+});
+
 test('unknown outcome with no visible quote stops for manual reconciliation', async () => {
   await assert.rejects(reconcileOrImport({
     reconcile: async () => false,

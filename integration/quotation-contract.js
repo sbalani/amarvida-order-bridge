@@ -63,6 +63,13 @@ async function reconcileOrImport(odoo, order) {
   if (!quote) {
     try {
       quote = await odoo.importQuotation(payload);
+      if (quote?.reconcile_required === true) {
+        if (quote.order_uuid !== payload.order_uuid || quote.request_hash !== hash) {
+          throw Object.assign(new Error('invalid reconciliation signal'), { permanent: true });
+        }
+        quote = await odoo.reconcile(payload.order_uuid, hash);
+        if (!quote) throw Object.assign(new Error('winner not yet visible: manual reconciliation required'), { ambiguous: true });
+      }
     } catch (error) {
       if (!error.ambiguous) throw error;
       quote = await odoo.reconcile(payload.order_uuid, hash);

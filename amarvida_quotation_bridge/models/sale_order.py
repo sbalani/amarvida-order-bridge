@@ -216,7 +216,10 @@ class SaleOrder(models.Model):
             # The conflicting transaction committed while the unique index waited.
             order = self._bridge_existing(values["order_uuid"], digest)
             if not order:
-                raise UserError("Concurrent quotation not yet visible; reconcile before retry") from exc
+                # Odoo may use a repeatable-read snapshot: after a unique-index
+                # conflict the winner is committed but invisible to this RPC.
+                # A new RPC transaction can reconcile it; do not re-import.
+                return {"reconcile_required": True, "order_uuid": values["order_uuid"], "request_hash": digest}
         return self._bridge_result(order)
 
     @api.model
