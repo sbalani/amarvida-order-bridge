@@ -91,7 +91,7 @@ class TestQuotationBridge(TransactionCase):
         report = self.bridge().bridge_render_proforma(request["order_uuid"], response["request_hash"])
         self.assertEqual(report["order_id"], response["order_id"])
         self.assertTrue(report["pdf_base64"].startswith("JVBER"))
-        html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma", res_ids=[response["order_id"]])
+        html, _ = self.env["ir.actions.report"]._render_qweb_html("sale.action_report_pro_forma_invoice", res_ids=[response["order_id"]])
         self.assertIn("Website quotation pending manual review", html.decode() if isinstance(html, bytes) else html)
         with self.assertRaises(ValidationError):
             self.bridge().bridge_render_proforma(request["order_uuid"], "0" * 64)

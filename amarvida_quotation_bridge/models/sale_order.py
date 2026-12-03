@@ -181,7 +181,7 @@ class SaleOrder(models.Model):
         order = self.sudo().browse(result["order_id"])
         if order.state not in ("draft", "sent"):
             raise UserError("Quotation requires manual review")
-        pdf, _ = self.env["ir.actions.report"].sudo()._render_qweb_pdf("sale.action_report_pro_forma", res_ids=order.ids)
+        pdf, _ = self.env["ir.actions.report"].sudo()._render_qweb_pdf("sale.action_report_pro_forma_invoice", res_ids=order.ids)
         if not pdf or not pdf.startswith(b"%PDF"):
             raise UserError("Native proforma rendering failed")
         return {"order_id": order.id, "order_uuid": order_uuid, "request_hash": request_hash,
