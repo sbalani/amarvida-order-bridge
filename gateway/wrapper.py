@@ -71,14 +71,31 @@ class Gateway:
 
     @staticmethod
     def _fetch_checks(sha):
-        url = f"https://api.github.com/repos/sbalani/amarvida-order-bridge/commits/{sha}/check-runs?per_page=100"
-        request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
-                                                       "User-Agent": "amarvida-app-gateway"})
-        with urllib.request.urlopen(request, timeout=12) as response:
-            raw = response.read(1024 * 1024 + 1)
-        if len(raw) > 1024 * 1024:
-            raise GatewayError("CI response exceeds limit")
-        return json.loads(raw)
+        root = "https://api.github.com/repos/sbalani/amarvida-order-bridge"
+        def get(url):
+            request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                           "User-Agent": "amarvida-app-gateway"})
+            with urllib.request.urlopen(request, timeout=12) as response:
+                raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise GatewayError("CI response exceeds limit")
+            return json.loads(raw)
+        checks = get(f"{root}/commits/{sha}/check-runs?per_page=100")
+        workflow = get(f"{root}/actions/workflows/{policy.WORKFLOW_ID}/runs?head_sha={sha}&branch={policy.BRANCH}&event=push&per_page=100")
+        runs = workflow.get("workflow_runs", [])
+        if checks.get("total_count", 101) > 100 or workflow.get("total_count", 101) > 100 or not runs:
+            raise GatewayError("Incomplete native CI runs")
+        # Only the most recent source-branch run may authorize promotion.
+        run_id = max(r["id"] for r in runs)
+        current = get(f"{root}/actions/runs/{run_id}")
+        attempt = current.get("run_attempt")
+        if not isinstance(attempt, int) or attempt < 1:
+            raise GatewayError("Incomplete native CI attempt")
+        jobs = get(f"{root}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+        if jobs.get("total_count", 101) > 100:
+            raise GatewayError("Incomplete native CI jobs")
+        return {"check_runs": checks["check_runs"], "workflow_run": current,
+                "workflow_runs": runs, "jobs": jobs["jobs"]}
 
     def _owned(self, path, directory=False):
         info = path.lstat()  # rejects missing files, never follows symlinks
@@ -88,19 +105,22 @@ class Gateway:
             raise GatewayError("App path ownership/type/mode invalid")
         return path
 
-    def _layout(self):
+    def _base_paths(self):
         for path in (self.base, self.base / "config", self.releases, self.cache):
             self._owned(path, directory=True)
+
+    def _layout(self):
+        self._base_paths()
         for path in (self.compose, self.runtime, self.template, self.cache / "config", self.state):
             self._owned(path)
         if (self.runtime.stat().st_mode & 0o077) or (self.state.stat().st_mode & 0o077):
             raise GatewayError("Runtime secrets and deploy state must be mode 0600")
-        self._flags()
+        worker_flag = self._flags()
         compose = json.loads(self.compose.read_text())
         active = json.loads(self.state.read_text())
         if not policy.SHA.fullmatch(active.get("active", "")):
             raise GatewayError("Current app SHA missing")
-        policy.compose_image(json.dumps(compose), active["active"])
+        policy.compose_image(json.dumps(compose), active["active"], worker_flag)
         if compose["services"]["api"]["image"] != f"{policy.IMAGE}:{active['active']}":
             raise GatewayError("Compose image differs from active state")
         return active
@@ -113,8 +133,9 @@ class Gateway:
                 if key in flags:
                     raise GatewayError("Duplicate app mail/worker flag")
                 flags[key] = value
-        if flags != {"WORKER_ENABLED": "false", "MAIL_PREPARE_ENABLED": "false"}:
-            raise GatewayError("Worker and mail must remain off for gateway operations")
+        if flags.get("WORKER_ENABLED") not in ("true", "false") or flags.get("MAIL_PREPARE_ENABLED") != "false":
+            raise GatewayError("Worker flag must be explicit; mail must remain off")
+        return flags["WORKER_ENABLED"]
 
     @contextmanager
     def _locked(self):
@@ -162,11 +183,13 @@ class Gateway:
     def _image(self, sha):
         return f"{policy.IMAGE}:{sha}"
 
-    def _compatible_image(self, sha):
+    def _compatible_image(self, sha, check_db=False):
         image = self._image(sha)
         if self.runner(["docker", "image", "inspect", "--format", "{{.Config.User}}", image]).strip() != "node":
             raise GatewayError("Non-root app image missing")
         self._run_app("bridge-check", image)
+        if check_db:
+            self._run_app("db-check", image)
 
     def _atomic(self, target, content):
         with tempfile.NamedTemporaryFile(mode="w", dir=target.parent, prefix=".app-staged-",
@@ -190,7 +213,7 @@ class Gateway:
 
     def _promote(self, sha, previous, action="release"):
         original = self.compose.read_text()
-        self._atomic(self.compose, policy.compose_image(original, sha))
+        self._atomic(self.compose, policy.compose_image(original, sha, self._flags()))
         try:
             self.runner(self._compose_cmd("up", "-d", "--no-deps", "api"))
             self._run_app("bridge-check")
@@ -214,6 +237,7 @@ class Gateway:
             self.runner(["docker", "build", "--file", str(self.template), "--tag", image, str(stage)])
             self._compatible_image(sha)
             self._run_app("migrate", image)  # additive indexes/ledger, no rollback of data
+            self._compatible_image(old_sha, check_db=True)  # migration must not strand rollback
             # Candidate has no host ports, bind mounts, Docker socket or mail/worker.
             candidate = "amarvida-candidate-" + sha[:12]
             self.runner(["docker", "run", "-d", "--name", candidate, "--network", policy.NETWORK,
@@ -233,8 +257,9 @@ class Gateway:
 
     def run(self, original):
         action, sha = policy.command(original)
-        state = self._layout()
+        self._base_paths()  # own the directory before opening its lock file
         with self._locked():
+            state = self._layout()  # compose/state read only under the lock
             if action == "release":
                 if sha == state["active"]:
                     raise GatewayError("Already active")
@@ -242,7 +267,7 @@ class Gateway:
             elif action == "rollback":
                 if state.get("previous") != sha or not policy.SHA.fullmatch(sha):
                     raise GatewayError("Only previous deployed app SHA may roll back")
-                self._compatible_image(sha)
+                self._compatible_image(sha, check_db=True)
                 self._promote(sha, state["active"], "rollback")
             elif action in ("health", "db-check", "migrate", "release-check"):
                 self._run_app(action)

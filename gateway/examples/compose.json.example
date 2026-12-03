@@ -3,7 +3,7 @@
     "api": {
       "image": "amarvida-pedido:0000000000000000000000000000000000000000",
       "env_file": "/opt/amarvida-pedido/config/runtime.env",
-      "networks": ["mailcheap-private"],
+      "networks": {"private": {"ipv4_address": "10.0.6.10"}},
       "environment": {
         "WORKER_ENABLED": "false",
         "MAIL_PREPARE_ENABLED": "false"
@@ -13,5 +13,5 @@
       "security_opt": ["no-new-privileges"]
     }
   },
-  "networks": {"mailcheap-private": {"external": true}}
+  "networks": {"private": {"external": true, "name": "mailcheap-private"}}
 }

@@ -35,6 +35,20 @@ def execute(method, args):
     return rpc('object', 'execute_kw', [db, uid, password, 'sale.order', method, args, {}])
 
 
+def generic(model, method, args, kwargs=None):
+    response = requests.post(URL, json={'jsonrpc': '2.0', 'method': 'call', 'id': 220,
+        'params': {'service': 'object', 'method': 'execute_kw',
+                   'args': [db, uid, password, model, method, args, kwargs or {}]}}, timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def denied(result, forbidden):
+    if 'error' not in result:
+        assert not result.get('result'), 'Generic RPC unexpectedly returned records'
+    assert forbidden not in json.dumps(result.get('result', {})), 'Generic RPC exposed quotation data'
+
+
 health = execute('bridge_health', [])
 assert health['status'] == 'ok' and health['version'] == '18.0.1.4.0' and health['currency'] == 'EUR'
 assert all(key in health for key in ('company_id', 'product_id', 'pricelist_id'))
@@ -46,6 +60,16 @@ payload = {'order_uuid': str(uuid.uuid4()), 'company': 'Empresa sintética',
     'city': 'Madrid', 'country': 'ES', 'notes': '', 'boxes': 3}
 quote = execute('bridge_import_quotation', [payload])
 assert quote['state'] == 'draft' and quote['currency'] == 'EUR' and quote['untaxed'] == '164.61', quote
+denied(generic('sale.order', 'search_read', [[('id', '=', quote['order_id'])]],
+               {'fields': ['name', 'partner_id']}), quote['order_name'])
+denied(generic('res.partner', 'search_read', [[('email', '=', payload['email'])]],
+               {'fields': ['name', 'email']}), payload['email'])
+denied(generic('res.company', 'search_read', [[('id', '=', health['company_id'])]],
+               {'fields': ['name']}), 'Empresa sintética')
+denied(generic('sale.order', 'create', [{'partner_id': 1}]), quote['order_name'])
+for forbidden_uuid, forbidden_hash in [(str(uuid.uuid4()), quote['request_hash']),
+                                       (payload['order_uuid'], '0' * 64)]:
+    denied(generic('sale.order', 'bridge_render_proforma', [forbidden_uuid, forbidden_hash]), '%PDF')
 assert execute('bridge_reconcile_quotation', [payload['order_uuid'], quote['request_hash']]) == quote
 pdf = execute('bridge_render_proforma', [payload['order_uuid'], quote['request_hash']])
 data = base64.b64decode(pdf['pdf_base64'])
@@ -59,6 +83,17 @@ assert '0,00' in text or '0.00' in text, text
 assert '164,61' in text or '164.61' in text, text
 assert 'Pro-Forma Invoice' not in text and 'Issued Date' not in text and 'Quotation Date' not in text, text
 assert 'factura proforma' in text.lower() and 'Fecha de emisión' in text, text
+session = requests.Session()
+login = session.post('http://127.0.0.1:8069/web/session/authenticate',
+    json={'jsonrpc': '2.0', 'method': 'call', 'params': {'db': db, 'login': user,
+        'password': password}}, timeout=30)
+login.raise_for_status()
+assert login.json().get('result', {}).get('uid') == uid
+for path in ('sale.report_saleorder_pro_forma', 'amarvida_quotation_bridge.report_bridge_proforma'):
+    route = session.get(f'http://127.0.0.1:8069/report/pdf/{path}/{quote["order_id"]}',
+        timeout=30, allow_redirects=False)
+    assert not route.content.startswith(b'%PDF'), 'Generic report route bypassed bridge authorization'
+    assert payload['address'] not in route.text and quote['order_name'] not in route.text, 'Report route exposed quotation'
 english_payload = {'order_uuid': 'a7d978fe-42e6-41f0-882e-b751c45bdd61',
     'company': 'Empresa de prueba', 'contactName': 'Contacto sintético',
     'email': 'english-quote@example.invalid', 'phone': '',

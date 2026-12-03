@@ -4,10 +4,24 @@ import os
 import tarfile
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 
 from gateway import policy
 from gateway.wrapper import Gateway, GatewayError
+
+
+def ci_bundle(sha):
+    run = {"id": 471, "workflow_id": policy.WORKFLOW_ID, "path": policy.WORKFLOW_PATH,
+           "event": "push", "head_branch": policy.BRANCH, "head_sha": sha,
+           "head_repository": {"id": policy.REPO_ID, "full_name": "sbalani/amarvida-order-bridge"},
+           "status": "completed", "conclusion": "success", "run_attempt": 1}
+    check = {"id": 42, "head_sha": sha, "name": "test", "status": "completed",
+             "conclusion": "success", "app": {"id": 15368},
+             "details_url": "https://github.com/sbalani/amarvida-order-bridge/actions/runs/471/job/42"}
+    job = {"id": 42, "check_run_url": "https://api.github.com/repos/sbalani/amarvida-order-bridge/check-runs/42",
+           "head_sha": sha, "name": "test", "run_attempt": 1, "status": "completed", "conclusion": "success"}
+    return {"check_runs": [check], "workflow_run": run, "workflow_runs": [run.copy()], "jobs": [job]}
 
 
 class TestPolicy(unittest.TestCase):
@@ -25,20 +39,36 @@ class TestPolicy(unittest.TestCase):
 
     def test_only_api_image_can_change(self):
         document = {"services": {"api": {"image": "amarvida-pedido:" + "a" * 40,
-            "networks": ["mailcheap-private"], "environment": {"WORKER_ENABLED": "false", "MAIL_PREPARE_ENABLED": "false"}},
-            "edge": {"image": "edge:unchanged"}}}
+            "networks": {"private": {"ipv4_address": "10.0.6.10"}},
+            "environment": {"WORKER_ENABLED": "false", "MAIL_PREPARE_ENABLED": "false"}},
+            "edge": {"image": "edge:unchanged"}},
+            "networks": {"private": {"external": True, "name": "mailcheap-private"}}}
         changed = json.loads(policy.compose_image(json.dumps(document), "b" * 40))
         self.assertEqual(changed["services"]["api"]["image"], "amarvida-pedido:" + "b" * 40)
         changed["services"]["api"]["image"] = document["services"]["api"]["image"]
         self.assertEqual(changed, document)
         for bad in ({"privileged": True}, {"volumes": ["/var/run/docker.sock:/var/run/docker.sock"]},
                     {"ports": ["8080:8080"]}, {"network_mode": "host"}, {"user": "root"},
-                    {"environment": {"WORKER_ENABLED": "true", "MAIL_PREPARE_ENABLED": "false"}},
+                    {"environment": {"WORKER_ENABLED": "true", "MAIL_PREPARE_ENABLED": "true"}},
                     {"networks": ["outside"]}, {"image": "other:latest"}):
             sample = json.loads(json.dumps(document))
             sample["services"]["api"].update(bad)
             with self.assertRaises(ValueError):
                 policy.compose_image(json.dumps(sample), "b" * 40)
+        on = json.loads(json.dumps(document))
+        on["services"]["api"]["environment"]["WORKER_ENABLED"] = "true"
+        self.assertEqual(json.loads(policy.compose_image(json.dumps(on), "b" * 40, "true"))["services"]["api"]["environment"],
+                         on["services"]["api"]["environment"])
+        with self.assertRaises(ValueError):
+            policy.compose_image(json.dumps(on), "b" * 40, "false")
+        extra = json.loads(json.dumps(document))
+        extra["services"]["api"]["networks"]["edge"] = {}
+        with self.assertRaises(ValueError):
+            policy.compose_image(json.dumps(extra), "b" * 40)
+        wrong_name = json.loads(json.dumps(document))
+        wrong_name["networks"]["private"]["name"] = "other"
+        with self.assertRaises(ValueError):
+            policy.compose_image(json.dumps(wrong_name), "b" * 40)
 
     def test_archive_rejects_paths_symlinks_devices_and_size(self):
         def pack(name, kind=tarfile.REGTYPE, content=b"safe"):
@@ -69,13 +99,33 @@ class TestPolicy(unittest.TestCase):
 
     def test_native_ci_must_match_exact_sha_and_app(self):
         sha = "a" * 40
-        success = {"head_sha": sha, "name": "test", "status": "completed",
-                   "conclusion": "success", "app": {"id": 15368}}
-        policy.check_runs({"check_runs": [success]}, sha)
+        policy.check_runs(ci_bundle(sha), sha)
         for change in ({"head_sha": "b" * 40}, {"conclusion": "failure"},
                        {"status": "queued"}, {"app": {"id": 1}}, {"name": "unrelated"}):
+            data = ci_bundle(sha)
+            data["check_runs"][0].update(change)
             with self.assertRaises(ValueError):
-                policy.check_runs({"check_runs": [{**success, **change}]}, sha)
+                policy.check_runs(data, sha)
+        for change in ({"workflow_id": 1}, {"path": ".github/workflows/other.yml"},
+                       {"event": "workflow_dispatch"}, {"head_branch": "other"},
+                       {"conclusion": "failure"}, {"status": "in_progress"},
+                       {"head_repository": {"id": 1}}, {"run_attempt": 2}):
+            data = ci_bundle(sha)
+            data["workflow_run"].update(change)
+            with self.assertRaises(ValueError):
+                policy.check_runs(data, sha)
+        data = ci_bundle(sha)
+        data["workflow_runs"].append({**data["workflow_run"], "id": 472, "conclusion": "failure"})
+        with self.assertRaises(ValueError):
+            policy.check_runs(data, sha)
+        data = ci_bundle(sha)
+        data["jobs"][0]["run_attempt"] = 0
+        with self.assertRaises(ValueError):
+            policy.check_runs(data, sha)
+        data = ci_bundle(sha)
+        data["check_runs"][0]["details_url"] = "https://github.com/sbalani/amarvida-order-bridge/actions/runs/999/job/42"
+        with self.assertRaises(ValueError):
+            policy.check_runs(data, sha)
 
     def test_logs_are_metadata_only(self):
         result = policy.redacted_log_counts("customer@example.invalid\nERROR password=secret\nWARNING token=secret")
@@ -94,9 +144,10 @@ class TestGateway(unittest.TestCase):
         self.old = "a" * 40
         self.new = "b" * 40
         self.compose = {"services": {"api": {"image": "amarvida-pedido:" + self.old,
-            "networks": ["mailcheap-private"],
+            "networks": {"private": {"ipv4_address": "10.0.6.10"}},
             "environment": {"WORKER_ENABLED": "false", "MAIL_PREPARE_ENABLED": "false"}},
-            "edge": {"image": "edge:untouched"}, "egress": {"image": "egress:untouched"}}}
+            "edge": {"image": "edge:untouched"}, "egress": {"image": "egress:untouched"}},
+            "networks": {"private": {"external": True, "name": "mailcheap-private"}}}
         self.write("compose.json", json.dumps(self.compose))
         self.write("config/runtime.env", "WORKER_ENABLED=false\nMAIL_PREPARE_ENABLED=false\nMONGODB_URI=synthetic-secret\n")
         self.write("config/Dockerfile.approved", "FROM node:24-alpine\nUSER node\n")
@@ -128,8 +179,7 @@ class TestGateway(unittest.TestCase):
             return "ok\n"
 
         self.gateway = Gateway(self.base, owner=os.getuid(), runner=fake_runner,
-                               fetcher=lambda sha: {"check_runs": [{"head_sha": sha, "name": "test",
-                                   "status": "completed", "conclusion": "success", "app": {"id": 15368}}]})
+                               fetcher=ci_bundle)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -159,13 +209,30 @@ class TestGateway(unittest.TestCase):
             self.gateway.run("health")
         (self.base / "config/runtime.env").chmod(0o600)
         self.write("config/runtime.env", "WORKER_ENABLED=true\nMAIL_PREPARE_ENABLED=false\n")
-        with self.assertRaises(GatewayError):
-            self.gateway.run("health")
+        with self.assertRaises(ValueError):
+            self.gateway.run("health")  # compose remains false; mismatched flags fail closed
+        self.compose["services"]["api"]["environment"]["WORKER_ENABLED"] = "true"
+        self.write("compose.json", json.dumps(self.compose))
+        self.assertEqual(self.gateway.run("health"), {"status": "ok", "command": "health"})
+        self.assertEqual(self.gateway.run("release " + self.new)["status"], "ok")
+        self.assertEqual(json.loads((self.base / "compose.json").read_text())["services"]["api"]["environment"]["WORKER_ENABLED"], "true")
+        self.assertTrue(any("WORKER_ENABLED=false" in args for args in self.commands if args[:2] == ["docker", "run"]))
         self.write("config/runtime.env", "WORKER_ENABLED=false\nMAIL_PREPARE_ENABLED=false\n")
         (self.base / "config/runtime.env").unlink()
         (self.base / "config/runtime.env").symlink_to(self.base / "config/deploy-state.json")
         with self.assertRaises(GatewayError):
             self.gateway.run("health")
+
+    def test_locked_state_is_fresh_not_cached_before_flock(self):
+        @contextmanager
+        def changed_before_lock_yields():
+            updated = json.loads(json.dumps(self.compose))
+            updated["services"]["api"]["image"] = "amarvida-pedido:" + self.new
+            self.write("compose.json", json.dumps(updated))
+            self.write("config/deploy-state.json", json.dumps({"active": self.new, "previous": self.old}))
+            yield
+        self.gateway._locked = changed_before_lock_yields
+        self.assertEqual(self.gateway.run("status"), {"active": self.new, "previous": self.old})
 
     def test_ci_gate_and_compose_release_rollback(self):
         runner = self.gateway.runner
@@ -177,12 +244,11 @@ class TestGateway(unittest.TestCase):
         with self.assertRaises(GatewayError):
             self.gateway.run("release " + self.new)
         self.gateway.runner = runner
-        self.gateway.fetcher = lambda _sha: {"check_runs": []}
+        self.gateway.fetcher = lambda sha: {**ci_bundle(sha), "check_runs": []}
         with self.assertRaises(ValueError):
             self.gateway.run("release " + self.new)
         self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
-        self.gateway.fetcher = lambda sha: {"check_runs": [{"head_sha": sha, "name": "test",
-            "status": "completed", "conclusion": "success", "app": {"id": 15368}}]}
+        self.gateway.fetcher = ci_bundle
         self.assertEqual(self.gateway.run("release " + self.new)["status"], "ok")
         changed = json.loads((self.base / "compose.json").read_text())
         changed["services"]["api"]["image"] = self.compose["services"]["api"]["image"]
@@ -207,6 +273,29 @@ class TestGateway(unittest.TestCase):
         self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
         self.assertEqual(json.loads((self.base / "compose.json").read_text()), self.compose)
         self.assertFalse(any(args[:2] == ["docker", "build"] for args in self.commands))
+
+    def test_candidate_migration_must_leave_old_image_db_compatible(self):
+        runner = self.gateway.runner
+        def incompatible_old(args, binary=False):
+            if args[:2] == ["docker", "run"] and args[-1] == "db-check" and f"amarvida-pedido:{self.old}" in args:
+                raise GatewayError("Previous app DB check failed")
+            return runner(args, binary=binary)
+        self.gateway.runner = incompatible_old
+        with self.assertRaises(GatewayError):
+            self.gateway.run("release " + self.new)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+        self.assertEqual(json.loads((self.base / "compose.json").read_text()), self.compose)
+        self.assertTrue(any(args[-1] == "migrate" for args in self.commands))
+        self.assertFalse(any("up" in args for args in self.commands))
+        self.gateway.runner = runner
+        # A rollback likewise must pass current-DB compatibility before changing compose.
+        self.gateway.run("release " + self.new)
+        self.gateway.runner = incompatible_old
+        count = len(self.commands)
+        with self.assertRaises(GatewayError):
+            self.gateway.run("rollback " + self.old)
+        self.assertEqual(len([args for args in self.commands[count:] if "up" in args]), 0)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.new)
 
 
 if __name__ == "__main__":
