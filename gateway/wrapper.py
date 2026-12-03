@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
@@ -34,13 +35,15 @@ class GatewayError(Exception):
 
 
 class Gateway:
-    def __init__(self, base=policy.APP, owner=0, runner=None, fetcher=None):
+    def __init__(self, base=policy.APP, owner=0, runner=None, fetcher=None, clock=None, sleep=None):
         # Production main() supplies only the fixed APP and UID 0. Synthetic
         # tests inject an isolated fixture and fake runner; SSH cannot do so.
         self.base = Path(base)
         self.owner = owner
         self.runner = runner or self._execute
         self.fetcher = fetcher or self._fetch_checks
+        self.clock = clock or time.monotonic
+        self.sleep = sleep or time.sleep
         self.compose = self.base / "compose.json"
         self.runtime = self.base / "config/runtime.env"
         self.template = self.base / "config/Dockerfile.approved"
@@ -51,7 +54,7 @@ class Gateway:
         self.releases = self.base / "releases"
 
     @staticmethod
-    def _execute(args, binary=False, limit=policy.MAX_ARCHIVE):
+    def _execute(args, binary=False, limit=policy.MAX_ARCHIVE, timeout=60):
         if binary:
             with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                   stdin=subprocess.DEVNULL, env=ENV, cwd="/") as process:
@@ -64,7 +67,7 @@ class Gateway:
                     raise GatewayError("App command failed")
                 return result
         result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL, env=ENV, cwd="/", timeout=60, check=False)
+                                stdin=subprocess.DEVNULL, env=ENV, cwd="/", timeout=timeout, check=False)
         if result.returncode or len(result.stdout) > 8192:
             raise GatewayError("App command failed")
         return result.stdout.decode("utf-8", "strict")
@@ -161,6 +164,18 @@ class Gateway:
                             "-e", "MAIL_PREPARE_ENABLED=false", image,
                             "node", "order-web/ops.js", command])
 
+    def _ready(self, args):
+        """Bound transient startup only; errors still fail closed after 45s."""
+        deadline = self.clock() + 45
+        while True:
+            try:
+                return self.runner(args, timeout=min(10, max(0.1, deadline - self.clock())))
+            except Exception as exc:
+                remaining = deadline - self.clock()
+                if remaining <= 0:
+                    raise GatewayError("App readiness failed within 45 seconds") from exc
+                self.sleep(min(2, remaining))
+
     def _git(self, *args, binary=False):
         return self.runner(["git", "--git-dir", str(self.cache), *args], binary=binary)
 
@@ -216,11 +231,15 @@ class Gateway:
         self._atomic(self.compose, policy.compose_image(original, sha, self._flags()))
         try:
             self.runner(self._compose_cmd("up", "-d", "--no-deps", "api"))
-            self._run_app("bridge-check")
-            self._run_app("release-check")
+            self._ready(self._compose_cmd("exec", "-T", "api", "node", "order-web/ops.js", "bridge-check"))
+            self._ready(self._compose_cmd("exec", "-T", "api", "node", "order-web/ops.js", "release-check"))
         except Exception:
             self._atomic(self.compose, original)
             self.runner(self._compose_cmd("up", "-d", "--no-deps", "api"))
+            try:
+                self._ready(self._compose_cmd("exec", "-T", "api", "node", "order-web/ops.js", "release-check"))
+            except Exception as exc:
+                raise GatewayError("Promotion and restore readiness failed; operator intervention required") from exc
             raise GatewayError("Promotion failed; compatible app code restored, DB unchanged")
         self._record({"active": sha, "previous": previous},
                      {"action": action, "active": sha, "previous": previous})
@@ -246,7 +265,7 @@ class Gateway:
                          "-e", "MAIL_PREPARE_ENABLED=false", "-e", "BIND=0.0.0.0",
                          "-e", "APP_URL=http://127.0.0.1:8080", image])
             try:
-                self.runner(["docker", "exec", candidate, "node", "order-web/ops.js", "release-check"])
+                self._ready(["docker", "exec", candidate, "node", "order-web/ops.js", "release-check"])
             finally:
                 self.runner(["docker", "rm", "-f", candidate])
             self._promote(sha, old_sha)

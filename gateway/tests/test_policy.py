@@ -161,7 +161,7 @@ class TestGateway(unittest.TestCase):
             tar.addfile(member, io.BytesIO(b"{}"))
         self.archive = archive.getvalue()
 
-        def fake_runner(args, binary=False):
+        def fake_runner(args, binary=False, timeout=None):
             self.commands.append(args)
             if binary:
                 return self.archive
@@ -236,10 +236,10 @@ class TestGateway(unittest.TestCase):
 
     def test_ci_gate_and_compose_release_rollback(self):
         runner = self.gateway.runner
-        def unpromoted(args, binary=False):
+        def unpromoted(args, binary=False, timeout=None):
             if "rev-parse" in args and "18.0-production" in args[-1]:
                 return self.old + "\n"
-            return runner(args, binary=binary)
+            return runner(args, binary=binary, timeout=timeout)
         self.gateway.runner = unpromoted
         with self.assertRaises(GatewayError):
             self.gateway.run("release " + self.new)
@@ -276,10 +276,10 @@ class TestGateway(unittest.TestCase):
 
     def test_candidate_migration_must_leave_old_image_db_compatible(self):
         runner = self.gateway.runner
-        def incompatible_old(args, binary=False):
+        def incompatible_old(args, binary=False, timeout=None):
             if args[:2] == ["docker", "run"] and args[-1] == "db-check" and f"amarvida-pedido:{self.old}" in args:
                 raise GatewayError("Previous app DB check failed")
-            return runner(args, binary=binary)
+            return runner(args, binary=binary, timeout=timeout)
         self.gateway.runner = incompatible_old
         with self.assertRaises(GatewayError):
             self.gateway.run("release " + self.new)
@@ -296,6 +296,63 @@ class TestGateway(unittest.TestCase):
             self.gateway.run("rollback " + self.old)
         self.assertEqual(len([args for args in self.commands[count:] if "up" in args]), 0)
         self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.new)
+
+    def test_candidate_active_and_rollback_wait_only_for_bounded_startup(self):
+        runner = self.gateway.runner
+        ticks = [0.0]
+        calls = {"candidate": 0, "active": 0}
+        def fake_sleep(seconds):
+            ticks[0] += seconds
+        def transient(args, binary=False, timeout=None):
+            candidate = args[:2] == ["docker", "exec"] and args[-1] == "release-check"
+            active = args[:2] == ["docker", "compose"] and args[-1] == "release-check"
+            if candidate or active:
+                key = "candidate" if candidate else "active"
+                calls[key] += 1
+                if calls[key] <= 2:
+                    raise GatewayError("Synthetic first-five-seconds readiness 503")
+            return runner(args, binary=binary, timeout=timeout)
+        self.gateway.runner = transient
+        self.gateway.clock = lambda: ticks[0]
+        self.gateway.sleep = fake_sleep
+        self.gateway.run("release " + self.new)
+        self.assertEqual(calls, {"candidate": 3, "active": 3})
+        self.gateway.run("rollback " + self.old)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+
+    def test_persistent_startup_failure_fails_within_45s_and_restores_code(self):
+        runner = self.gateway.runner
+        ticks = [0.0]
+        def fake_sleep(seconds):
+            ticks[0] += seconds
+        def no_candidate(args, binary=False, timeout=None):
+            if args[:2] == ["docker", "exec"] and args[-1] == "release-check":
+                raise GatewayError("Synthetic candidate never ready")
+            return runner(args, binary=binary, timeout=timeout)
+        self.gateway.runner = no_candidate
+        self.gateway.clock = lambda: ticks[0]
+        self.gateway.sleep = fake_sleep
+        with self.assertRaisesRegex(GatewayError, "within 45 seconds"):
+            self.gateway.run("release " + self.new)
+        self.assertEqual(ticks[0], 45.0)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+        self.assertEqual(json.loads((self.base / "compose.json").read_text()), self.compose)
+
+    def test_persistent_active_failure_does_not_claim_successful_restore(self):
+        runner = self.gateway.runner
+        ticks = [0.0]
+        def no_active(args, binary=False, timeout=None):
+            if args[:2] == ["docker", "compose"] and args[-1] == "release-check":
+                raise GatewayError("Synthetic active app never ready")
+            return runner(args, binary=binary, timeout=timeout)
+        self.gateway.runner = no_active
+        self.gateway.clock = lambda: ticks[0]
+        self.gateway.sleep = lambda seconds: ticks.__setitem__(0, ticks[0] + seconds)
+        with self.assertRaisesRegex(GatewayError, "operator intervention required"):
+            self.gateway.run("release " + self.new)
+        self.assertEqual(json.loads((self.base / "config/deploy-state.json").read_text())["active"], self.old)
+        self.assertEqual(json.loads((self.base / "compose.json").read_text()), self.compose)
+        self.assertEqual(ticks[0], 90.0)  # 45s promoted + 45s restore gate
 
 
 if __name__ == "__main__":
