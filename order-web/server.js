@@ -93,15 +93,21 @@ async function listen(config = process.env) {
   let interval;
   if (config.WORKER_ENABLED === 'true') {
     const owner = randomUUID();
+    let odoo;
+    let running = false;
     const countries = (config.APPROVED_COUNTRIES || '').split(',').filter(Boolean);
     interval = setInterval(async () => {
+      if (running) return;
+      running = true;
       try {
         await assertHealthy(db);
-        const odoo = await createOdoo({ url: config.ODOO_URL, db: config.ODOO_DB, login: config.ODOO_LOGIN, password: config.ODOO_PASSWORD });
+        odoo ||= await createOdoo({ url: config.ODOO_URL, db: config.ODOO_DB,
+          login: config.ODOO_LOGIN, password: config.ODOO_PASSWORD });
         await workOne({ db, accountId, owner, odoo, approvedCountries: countries,
           prepareMail: config.MAIL_PREPARE_ENABLED === 'true', sender: config.VERIFIED_SENDER || '',
           replyTo: config.REPLY_TO || '' });
       } catch (error) { console.error('order worker stopped on error:', error.message); }
+      finally { running = false; }
     }, 5000);
   }
   return { server, client, close: async () => { if (interval) clearInterval(interval); server.close(); await client.close(); } };

@@ -54,6 +54,27 @@ test('invalid input, unknown countries and missing terms fail before writing', (
   }
 });
 
+test('real replica set: email/day and account-global/day budgets reject excess without an order', async () => {
+  const client = new MongoClient(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/?replicaSet=rs0');
+  await client.connect();
+  const db = client.db(`amarvida_synthetic_${randomUUID().replaceAll('-', '')}`);
+  const accountId = new ObjectId();
+  try {
+    await migrate(db);
+    for (let n = 0; n < 5; n++) {
+      assert.equal((await submit({ client, db, accountId, ip: `different-ip-${n}`, body: body() })).code, 201);
+    }
+    assert.equal((await submit({ client, db, accountId, ip: 'different-ip-6', body: body() })).code, 429);
+    for (let n = 5; n < 100; n++) {
+      assert.equal((await submit({ client, db, accountId, ip: `different-ip-${n}`,
+        body: { ...body(), email: `test${n}@example.invalid` } })).code, 201);
+    }
+    assert.equal((await submit({ client, db, accountId, ip: 'different-ip-101',
+      body: { ...body(), email: 'last@example.invalid' } })).code, 429);
+    assert.equal(await db.collection('orderrequests').countDocuments({ accountId }), 100);
+  } finally { await db.dropDatabase(); await client.close(); }
+});
+
 test('real replica set: worker reclaims lease, gates tax destination and never prepares mail by default', async () => {
   const client = new MongoClient(process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/?replicaSet=rs0');
   await client.connect();

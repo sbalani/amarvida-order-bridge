@@ -30,6 +30,10 @@ jobs:
           docker exec amarvida-mongo-ci mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
           npm ci --prefix order-web --ignore-scripts --no-audit --no-fund
           MONGODB_URI='mongodb://127.0.0.1:27017/?replicaSet=rs0' npm test --prefix order-web
+      - name: Build non-root order service image
+        run: |
+          docker build -f order-web/Dockerfile -t amarvida-order-web:synthetic .
+          test "$(docker image inspect amarvida-order-web:synthetic --format '{{.Config.User}}')" = node
       - name: Install addon and run native tests on a synthetic database
         run: |
           set -o pipefail
