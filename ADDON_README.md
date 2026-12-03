@@ -1,6 +1,6 @@
 # AmarVida quotation bridge — Odoo 18.0 candidate
 
-`amarvida_quotation_bridge/` is reviewable Odoo 18 source. The operator reports that version `18.0.1.3.0` is installed on the target and company/product/pricelist are configured; this agent has not made or verified live changes. Candidate **`18.0.1.4.0`** requires a separately approved CloudPepper Apps upgrade and active, translated `es_ES` before an automated worker can pass `bridge_health`. The operator fetched the public read-only `/web/webclient/version_info` endpoint on **2026-12-03**: `server_version=18.0`, `server_serie=18.0`, `protocol_version=1`. Synthetic CI does not establish deployed runtime compatibility.
+`amarvida_quotation_bridge/` is reviewable Odoo 18 source. The operator reports that version **`18.0.1.4.0`** and active Spanish translations are installed on the target with company/product/pricelist configured; this agent did not install or change live Odoo. The app-only `release-check` personally exercised through the forced gateway returned `ok`; the operator separately reports native Spanish PDF and the worker reconciling the same single approved test request without mail. The operator fetched the public read-only `/web/webclient/version_info` endpoint on **2026-12-03**: `server_version=18.0`, `server_serie=18.0`, `protocol_version=1`. Synthetic CI alone does not establish deployed runtime compatibility.
 
 ## Installation proposal (approval required)
 
