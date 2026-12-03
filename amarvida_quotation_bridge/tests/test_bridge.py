@@ -230,8 +230,18 @@ class TestQuotationBridge(TransactionCase):
         response = scoped.bridge_import_quotation(request)
         self.assertEqual(scoped.bridge_reconcile_quotation(request["order_uuid"], response["request_hash"]), response)
         unrelated = self.env["res.partner"].create({"name": "Synthetic unrelated partner"})
-        with self.assertRaises(AccessError):
-            unrelated.with_user(restricted).read(["name"])
+        order = self.env["sale.order"].create({"partner_id": unrelated.id})
+        company = self.env["res.company"].create({"name": "Synthetic unrelated company"})
+        journal = self.env["account.journal"].create({"name": "Synthetic only-group journal",
+            "code": "SGR", "type": "sale", "company_id": self.company.id})
+        invoice = self.env["account.move"].create({"move_type": "out_invoice",
+            "partner_id": unrelated.id, "journal_id": journal.id})
+        for record in (unrelated, order, company, invoice):
+            with self.subTest(model=record._name):
+                with self.assertRaises(AccessError):
+                    record.with_user(restricted).read(["name"])
+        if "stock.move" in self.env.registry.models:
+            self.assertFalse(self.env["stock.move"].with_user(restricted).check_access_rights("read", raise_exception=False))
 
     def test_company_boundary(self):
         other = self.env["res.company"].create({"name": "Synthetic unrelated company"})
