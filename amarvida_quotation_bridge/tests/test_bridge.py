@@ -202,11 +202,14 @@ class TestQuotationBridge(TransactionCase):
         unrelated_partner = self.env["res.partner"].create({"name": "Synthetic unrelated customer"})
         unrelated_order = self.env["sale.order"].create({"partner_id": unrelated_partner.id})
         other_company = self.env["res.company"].create({"name": "Synthetic unrelated company"})
-        for record in (unrelated_partner, unrelated_order, other_company):
+        sales_journal = self.env["account.journal"].create({"name": "Synthetic sales journal",
+            "code": "SYN", "type": "sale", "company_id": self.company.id})
+        unrelated_invoice = self.env["account.move"].create({"move_type": "out_invoice",
+            "partner_id": unrelated_partner.id, "journal_id": sales_journal.id})
+        for record in (unrelated_partner, unrelated_order, other_company, unrelated_invoice):
             with self.subTest(model=record._name):
                 with self.assertRaises(AccessError):
                     record.with_user(self.bridge_user).read(["name"])
-        self.assertFalse(self.env["account.move"].with_user(self.bridge_user).check_access_rights("read", raise_exception=False))
         if "stock.move" in self.env.registry.models:
             self.assertFalse(self.env["stock.move"].with_user(self.bridge_user).check_access_rights("read", raise_exception=False))
 

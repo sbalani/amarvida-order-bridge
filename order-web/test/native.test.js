@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { migrate, assertHealthy } = require('../migration');
 const { submit, claim, workOne, parseOrder, assertAccountActive } = require('../lib');
 const { listen } = require('../server');
+const { main: appOperation } = require('../ops');
 const SECRET = 'synthetic-only-32-character-hmac-test';
 const submitOrder = ({ db, accountId, ip, body: payload }) => submit({ db, accountId, ip, rateSecret: SECRET, body: payload });
 
@@ -202,6 +203,9 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
   await setup.connect();
   await seedView(setup.db(dbname), accountId);
   await setup.close();
+  const appConfig = { MONGODB_URI: process.env.MONGODB_URI,
+    MONGODB_DB: dbname, ACCOUNT_ID: accountId.toHexString() };
+  assert.deepEqual(await appOperation('migrate', appConfig), { status: 'ok', command: 'migrate' });
   const app = await listen({ PUBLIC_ORIGIN: 'https://pedido.amarvidamango.com', ACCOUNT_ID: accountId.toHexString(),
     MONGODB_URI: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/?replicaSet=rs0',
     MONGODB_DB: dbname, RATE_HASH_KEY: SECRET, PORT: '0',
@@ -209,6 +213,9 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
   await new Promise(resolve => app.server.once('listening', resolve));
   const url = `http://127.0.0.1:${app.server.address().port}`;
   try {
+    assert.deepEqual(await appOperation('health', { APP_URL: url }), { status: 'ok', command: 'health' });
+    assert.deepEqual(await appOperation('release-check', { ...appConfig, APP_URL: url }),
+      { status: 'ok', command: 'release-check' });
     const healthy = await fetch(`${url}/healthz`);
     assert.equal(healthy.status, 200);
     assert.deepEqual(await healthy.json(), { status: 'ok' });
@@ -229,6 +236,7 @@ test('HTTP page and guarded POST use synthetic account only; no public UUID look
     assert.equal((await post('https://pedido.amarvidamango.com', request)).status, 200);
     await app.client.db(dbname).collection('accounts').updateOne({ _id: accountId }, { $set: { status: 'paused' } });
     assert.equal((await fetch(`${url}/healthz`)).status, 503);
+    await assert.rejects(appOperation('release-check', { ...appConfig, APP_URL: url }), /Account missing/);
     assert.equal((await post('https://pedido.amarvidamango.com', body())).status, 403);
     assert.equal((await fetch(`${url}/internal/bridges`, { headers: { authorization: 'Bearer synthetic-only-operator-token-32-characters' } })).status, 404);
     await app.client.db(dbname).collection('accounts').updateOne({ _id: accountId }, { $set: { status: 'active' } });
