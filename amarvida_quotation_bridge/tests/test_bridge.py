@@ -127,11 +127,12 @@ class TestQuotationBridge(TransactionCase):
         request = self.payload()
         result = self.bridge().bridge_import_quotation(request)
         original = self.env["sale.order"].browse(result["order_id"])
+        unrelated = self.env["sale.order"].sudo().create({"partner_id": original.partner_id.id,
+            "company_id": self.company.id, "pricelist_id": self.pricelist.id})
         with self.assertRaises(IntegrityError):
             with self.env.cr.savepoint():
-                self.env["sale.order"].sudo().create({"partner_id": original.partner_id.id,
-                    "company_id": self.company.id, "pricelist_id": self.pricelist.id,
-                    "amarvida_external_uuid": request["order_uuid"], "amarvida_request_hash": result["request_hash"]})
+                self.env.cr.execute("UPDATE sale_order SET amarvida_external_uuid = %s WHERE id = %s",
+                                    (request["order_uuid"], unrelated.id))
         self.assertEqual(self.env["sale.order"].search_count([("amarvida_external_uuid", "=", request["order_uuid"])]), 1)
 
     def test_existing_quote_tamper_blocks_reconcile_and_pdf(self):
